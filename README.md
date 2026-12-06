@@ -18,7 +18,7 @@ spin, scratch or pay a math entry fee twice.
 ## Requirements
 
 - A **Cloudflare account** on the Free plan.
-- **Node.js 20+** and npm.
+- **Node.js 22.12+** and npm.
 - A **Telegram** account and a bot token from [@BotFather](https://t.me/BotFather).
 - Your **Ncell number** and phone, for a one-time OTP login.
 

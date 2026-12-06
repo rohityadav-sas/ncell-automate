@@ -6,7 +6,7 @@
   "description": "Daily Ncell rewards automation on Cloudflare Workers Free, controlled by Telegram.",
   "license": "MIT",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.12.0"
   },
   "repository": {
     "type": "git",

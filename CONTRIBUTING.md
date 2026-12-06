@@ -4,7 +4,7 @@ Thanks for improving ncell-automate.
 
 ## Development
 
-Use Node 20 or newer.
+Use Node 22.12 or newer.
 
 ```sh
 npm install

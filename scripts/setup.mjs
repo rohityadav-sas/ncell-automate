@@ -184,8 +184,10 @@ await main(async () => {
     return;
   }
 
-  const nodeMajor = Number(process.versions.node.split('.')[0]);
-  if (nodeMajor < 20) throw new Error('Node 20 or newer is required');
+  const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+  if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 12)) {
+    throw new Error('Node 22.12 or newer is required (Wrangler 4.171 needs it)');
+  }
 
   const existing = readExisting();
   if (!existsSync(join(ROOT, 'node_modules', '.bin', 'wrangler'))) {
