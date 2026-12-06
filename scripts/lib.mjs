@@ -8,6 +8,10 @@ import { stdin, stdout } from 'node:process';
 
 export const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 export const CONFIG_PATH = join(ROOT, '.ncell-automate.json');
+export const IS_WINDOWS = process.platform === 'win32';
+/** .cmd shims need a shell on Windows. */
+export const NPM = IS_WINDOWS ? 'npm.cmd' : 'npm';
+export const NPX = IS_WINDOWS ? 'npx.cmd' : 'npx';
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function loadConfig() {
@@ -132,7 +136,12 @@ export function printStatus(status) {
 }
 
 export function runCommand(command, args, options = {}) {
-  const result = spawnSync(command, args, { cwd: ROOT, stdio: 'inherit', ...options });
+  const result = spawnSync(command, args, {
+    cwd: ROOT,
+    stdio: 'inherit',
+    shell: IS_WINDOWS,
+    ...options,
+  });
   if (result.error) throw result.error;
   if (result.status !== 0) {
     throw new Error(`${command} ${args.join(' ')} exited with status ${result.status}`);
@@ -141,10 +150,11 @@ export function runCommand(command, args, options = {}) {
 }
 
 export function setSecret(name, value) {
-  const result = spawnSync('npx', ['wrangler', 'secret', 'put', name], {
+  const result = spawnSync(NPX, ['wrangler', 'secret', 'put', name], {
     cwd: ROOT,
     input: `${value}\n`,
     stdio: ['pipe', 'inherit', 'inherit'],
+    shell: IS_WINDOWS,
   });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`Could not set the ${name} secret`);
@@ -153,9 +163,10 @@ export function setSecret(name, value) {
 /** Deploy with output captured so the setup script can discover the workers.dev URL. */
 export function deployWorker() {
   return new Promise((resolve, reject) => {
-    const child = spawn('npx', ['wrangler', 'deploy'], {
+    const child = spawn(NPX, ['wrangler', 'deploy'], {
       cwd: ROOT,
       stdio: ['inherit', 'pipe', 'pipe'],
+      shell: IS_WINDOWS,
     });
     let output = '';
     child.stdout.on('data', (chunk) => {

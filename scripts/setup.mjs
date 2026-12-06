@@ -4,6 +4,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   CONFIG_PATH,
+  IS_WINDOWS,
+  NPM,
+  NPX,
   ROOT,
   api,
   argument,
@@ -55,13 +58,14 @@ function readExisting() {
 }
 
 async function ensureCloudflare() {
-  const who = spawnSync('npx', ['wrangler', 'whoami'], {
+  const who = spawnSync(NPX, ['wrangler', 'whoami'], {
     cwd: ROOT,
     encoding: 'utf8',
+    shell: IS_WINDOWS,
   });
   if (who.status === 0) return;
   console.log('Cloudflare login required. A browser window will open.\n');
-  runCommand('npx', ['wrangler', 'login']);
+  runCommand(NPX, ['wrangler', 'login']);
 }
 
 async function setupTelegram(config) {
@@ -192,7 +196,7 @@ await main(async () => {
   const existing = readExisting();
   if (!existsSync(join(ROOT, 'node_modules', '.bin', 'wrangler'))) {
     console.log('Installing dependencies...\n');
-    runCommand('npm', ['install']);
+    runCommand(NPM, ['install']);
   }
 
   await ensureCloudflare();

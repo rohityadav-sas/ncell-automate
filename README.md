@@ -18,9 +18,10 @@ spin, scratch or pay a math entry fee twice.
 ## Requirements
 
 - A **Cloudflare account** on the Free plan.
-- **Node.js 22.12+** and npm.
+- **Node.js 22.12+** and npm. The repo includes `.nvmrc`; run `nvm use` if you use nvm.
 - A **Telegram** account and a bot token from [@BotFather](https://t.me/BotFather).
 - Your **Ncell number** and phone, for a one-time OTP login.
+- macOS, Linux, WSL, or native Windows.
 
 ## Quick start
 
