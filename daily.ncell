@@ -1,0 +1,28 @@
+#Subscribe to 100MB free plan daily
+ncell plans subscribe 1225 --yes
+
+# Daily rewards
+ncell game check-in
+ncell game claim-task 1,2,3,4,5,6,7,8
+
+# Spinner reward
+ncell game spin --count 5
+ncell game claim-task 22
+
+# Scratch card reward
+ncell game scratch --count 4
+ncell game claim-task 23
+
+# Math reward
+ncell game math --count 1
+ncell game claim-task 26
+
+# Game Warrior reward
+ncell game claim-task 18
+
+# Spend remaining tokens
+ncell game spin --count all
+
+# Final checks
+ncell game status
+ncell game ranks

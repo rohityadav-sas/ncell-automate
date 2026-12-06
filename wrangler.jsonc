@@ -1,0 +1,17 @@
+{
+  // Workers FREE plan only: no paid features, no limits override, no external dependencies.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ncell-automate",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-04",
+  "rules": [{ "type": "Text", "globs": ["**/*.ncell"], "fallthrough": true }],
+  "observability": { "enabled": true },
+
+  // Watchdog only. The exact-midnight run is a Durable Object alarm (see src/scheduler.ts).
+  // 18:20 UTC = 00:05 Nepal time (UTC+5:45, no daylight saving).
+  "triggers": { "crons": ["20 18 * * *"] },
+
+  // Free plan requires SQLite-backed Durable Objects.
+  "durable_objects": { "bindings": [{ "name": "SCHEDULER", "class_name": "Scheduler" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Scheduler"] }]
+}

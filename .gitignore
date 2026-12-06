@@ -1,0 +1,11 @@
+node_modules
+.wrangler
+dist
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.ncell-automate.json
+.admin-token
+.env
+.env.*
+.DS_Store

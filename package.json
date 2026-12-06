@@ -1,0 +1,49 @@
+{
+  "name": "ncell-automate",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Daily Ncell rewards automation on Cloudflare Workers Free, controlled by Telegram.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rohityadav-sas/ncell-automate.git"
+  },
+  "homepage": "https://github.com/rohityadav-sas/ncell-automate#readme",
+  "bugs": {
+    "url": "https://github.com/rohityadav-sas/ncell-automate/issues"
+  },
+  "keywords": [
+    "ncell",
+    "nepal",
+    "cloudflare-workers",
+    "telegram-bot",
+    "automation",
+    "durable-objects"
+  ],
+  "scripts": {
+    "dev": "wrangler dev --test-scheduled",
+    "deploy": "wrangler deploy",
+    "setup": "node scripts/setup.mjs",
+    "login": "node scripts/login.mjs",
+    "telegram:setup": "node scripts/telegram.mjs",
+    "telegram:reset": "node scripts/telegram-reset.mjs",
+    "status": "node scripts/status.mjs",
+    "smoke": "node scripts/smoke.mjs",
+    "run": "node scripts/run.mjs",
+    "check": "tsc --noEmit",
+    "test": "tsx test/script.test.ts && tsx test/game.test.ts && tsx test/engine.test.ts",
+    "test:e2e": "tsx test/e2e.ts && tsx test/cli-e2e.ts && tsx test/telegram-e2e.ts",
+    "bench": "tsx test/bench.ts"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261202.1",
+    "@types/node": "^22.20.5",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.0",
+    "wrangler": "^4.171.0"
+  }
+}
