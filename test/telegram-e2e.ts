@@ -171,10 +171,16 @@ try {
     ].join('\n'),
   );
 
+  let workerLog = '';
   worker = spawn('npx', ['wrangler', 'dev', '--port', String(WORKER_PORT), '--persist-to', state], {
-    stdio: 'ignore',
+    stdio: ['ignore', 'pipe', 'pipe'],
     detached: true,
   });
+  const capture = (chunk: Buffer) => {
+    workerLog = `${workerLog}${chunk.toString()}`.slice(-20_000);
+  };
+  worker.stdout?.on('data', capture);
+  worker.stderr?.on('data', capture);
   let up = false;
   for (let i = 0; i < 60; i++) {
     try {
@@ -187,7 +193,7 @@ try {
     }
     await sleep(500);
   }
-  if (!up) throw new Error('wrangler dev did not start');
+  if (!up) throw new Error(`wrangler dev did not start:\n${workerLog.slice(-6000)}`);
 
   // ---- admin-only webhook setup through the Worker (this machine may not reach Telegram)
   const setupResponse = await fetch(`http://127.0.0.1:${WORKER_PORT}/telegram/setup`, {

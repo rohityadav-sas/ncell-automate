@@ -39,10 +39,16 @@ async function startWorker(state: string, extraVars: string): Promise<ChildProce
     DEV_VARS,
     `ADMIN_TOKEN=${TOKEN}\nNCELL_API_BASE=http://127.0.0.1:${MOCK_PORT}/api\nNCELL_GAME_BASE=http://127.0.0.1:${MOCK_PORT}/ncellapp/checkin\n${extraVars}`,
   );
+  let log = '';
   const child = spawn('npx', ['wrangler', 'dev', '--port', String(WORKER_PORT), '--persist-to', state], {
-    stdio: 'ignore',
+    stdio: ['ignore', 'pipe', 'pipe'],
     detached: true,
   });
+  const capture = (chunk: Buffer) => {
+    log = `${log}${chunk.toString()}`.slice(-20_000);
+  };
+  child.stdout?.on('data', capture);
+  child.stderr?.on('data', capture);
   for (let i = 0; i < 60; i++) {
     try {
       if ((await fetch(`http://127.0.0.1:${WORKER_PORT}/health`)).ok) return child;
@@ -52,7 +58,7 @@ async function startWorker(state: string, extraVars: string): Promise<ChildProce
     await new Promise((r) => setTimeout(r, 500));
   }
   stop(child);
-  throw new Error('wrangler dev did not start');
+  throw new Error(`wrangler dev did not start:\n${log.slice(-6000)}`);
 }
 
 const call = async (method: string, path: string, body?: unknown) => {
