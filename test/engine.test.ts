@@ -317,4 +317,33 @@ ncell game status
   }
   console.log(`plan retry crash fuzz ok: ${scenarios} scenarios over ${total} operations`);
 }
+// 16) Weekly ranks are persisted for /status, and a changed leaderboard never fails the run.
+{
+  const w = new World();
+  w.login();
+  w.startRun('ncell game ranks');
+  assert.equal((await w.runAll(32)).ok, true);
+  assert.deepEqual(w.data.get('gameRank'), {
+    rank: 1234,
+    points: 4560,
+    prize: '100MB',
+    prizeMb: 100,
+    at: w.clock,
+  });
+
+  const outside = new World();
+  outside.login();
+  outside.mock.ranksHtml = outside.mock.ranksHtml.replace('#1,234', '#4,000');
+  outside.startRun('ncell game ranks');
+  assert.equal((await outside.runAll(32)).ok, true);
+  assert.equal((outside.data.get('gameRank') as { outsidePrizes: boolean }).outsidePrizes, true);
+
+  const broken = new World();
+  broken.login();
+  broken.mock.ranksHtml = '<html><h1>Login required</h1></html>';
+  broken.startRun('ncell game ranks');
+  assert.equal((await broken.runAll(32)).ok, true, 'rank parsing is best effort');
+  assert.equal(broken.data.get('gameRank'), undefined);
+  console.log('game rank persistence ok');
+}
 console.log('engine ok');

@@ -24,6 +24,21 @@ export class MockNcell {
   // game side
   csrf = 'CSRF-TOKEN-1';
   tokens = 600;
+  /** Authenticated weekly leaderboard returned by `game ranks`. */
+  ranksHtml = `<html><body>
+    <div class="last-week-card"><div class="rank-hero-purple">#4,321</div></div>
+    <span class="text-white font-semibold text-sm">Your Performance</span>
+    <div class="text-5xl font-900 text-yellow-400 rank-hero leading-none">#1,234</div>
+    <div class="text-xl font-800 text-white leading-none">4,560</div>
+    <div class="text-xl font-800 text-emerald-400 leading-none">0</div>
+    <p class="uppercase">Weekly Prize Pool</p>
+    <div>1 - 10</div><div>50GB</div>
+    <div>11 - 60</div><div>10GB</div>
+    <div>61 - 160</div><div>5GB</div>
+    <div>161 - 410</div><div>1GB</div>
+    <div>411 - 910</div><div>500MB</div>
+    <div>911 - 3410</div><div>100MB</div>
+  </body></html>`;
   checkedIn = false;
   claimed = new Set<number>();
   mathActive = false;
@@ -131,7 +146,7 @@ export class MockNcell {
         { headers: { 'content-type': 'text/html', 'set-cookie': 'PHPSESSID=sess-1; path=/; HttpOnly' } },
       );
     }
-    if (path === '/ranks.php') return new Response('<html><h1>Leaderboard</h1></html>');
+    if (path === '/ranks.php') return new Response(this.ranksHtml, { headers: { 'content-type': 'text/html' } });
     if (!cookie.includes('PHPSESSID=sess-1')) return json({ success: false, error: 'No session' }, 403);
     if (path === '/api/challenge_status.php') {
       return json({ success: true, challenges: Array.from({ length: 8 }, (_, i) => ({ id: i + 1, completed: 1, rewarded: this.claimed.has(i + 1) ? 1 : 0 })) });

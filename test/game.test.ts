@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { Game, parsePage } from '../src/game';
+import { Game, parsePage, parseRanks } from '../src/game';
 
 const page = (input: string, tokens = '<div id="tokens-display">1,234</div>') =>
   `<html><body>${input}${tokens}</body></html>`;
@@ -79,5 +79,44 @@ await assert.rejects(
     ),
   /CSRF token/,
 );
+
+// Weekly leaderboard: rank, points and the matching prize band.
+const rankPage = (rank: string, points = '4,560', prizeTable = true) => `<html><body>
+  <div class="last-week-card"><div class="rank-hero-purple">#9,999</div></div>
+  <span>Your Performance</span>
+  <div class="text-5xl font-900 text-yellow-400 rank-hero leading-none">${rank}</div>
+  <div class="text-xl font-800 text-white leading-none">${points}</div>
+  <div class="text-xl font-800 text-emerald-400 leading-none">0</div>
+  ${prizeTable ? `<p>Weekly Prize Pool</p>
+  <div>1 - 10</div><div>50GB</div>
+  <div>11 - 60</div><div>10GB</div>
+  <div>61 - 160</div><div>5GB</div>
+  <div>161 - 410</div><div>1GB</div>
+  <div>411 - 910</div><div>500MB</div>
+  <div>911 - 3410</div><div>100MB</div>` : ''}
+</body></html>`;
+assert.deepEqual(parseRanks(rankPage('#1,234')), {
+  rank: 1234,
+  points: 4560,
+  prize: '100MB',
+  prizeMb: 100,
+});
+assert.deepEqual(parseRanks(rankPage('#1')), {
+  rank: 1,
+  points: 4560,
+  prize: '50GB',
+  prizeMb: 51200,
+});
+assert.deepEqual(parseRanks(rankPage('#4,000')), {
+  rank: 4000,
+  points: 4560,
+  outsidePrizes: true,
+});
+assert.deepEqual(parseRanks(rankPage('#1,234', '4,560', false)), {
+  rank: 1234,
+  points: 4560,
+});
+assert.deepEqual(parseRanks('<html><body><h1>Login required</h1></body></html>'), {});
+assert.deepEqual(parseRanks('<html><div class="rank-hero-purple">#7</div></html>'), {});
 
 console.log('game page ok');

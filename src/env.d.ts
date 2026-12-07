@@ -5,6 +5,8 @@ declare global {
     SCHEDULER: DurableObjectNamespace<Scheduler>;
     /** Secret. Protects every HTTP endpoint. Generate with: openssl rand -hex 32 */
     ADMIN_TOKEN: string;
+    /** Secret. The one Ncell number this deployment belongs to; setup saves it. */
+    NCELL_NUMBER?: string;
     /** Optional secret: URL that receives a POST when a scheduled run fails (e.g. https://ntfy.sh/your-topic). */
     NOTIFY_URL?: string;
     /** Optional: "false" keeps going after a failed command (default: stop, like `ncell script run`). */

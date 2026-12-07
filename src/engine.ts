@@ -54,6 +54,19 @@ export interface PlanClaim {
   subscriptionCode?: string;
 }
 
+/** Persisted across runs: the last weekly rank seen on the leaderboard. */
+export interface GameRank {
+  rank: number;
+  points?: number;
+  /** Reward label from the leaderboard, for example "100MB". */
+  prize?: string;
+  /** The same reward converted to megabytes. */
+  prizeMb?: number;
+  /** The rank was readable but outside every prize band. */
+  outsidePrizes?: boolean;
+  at: number;
+}
+
 export interface PlanWait {
   plan: string;
   until: number;
@@ -356,7 +369,18 @@ export async function runSlice(sv: Services): Promise<Outcome> {
           const data = await g.status();
           await advance(cmd, { tokens: g.state.tokens, tasks: Array.isArray(data.challenges) ? data.challenges.length : undefined });
         } else {
-          await advance(cmd, await g.ranks());
+          const data = await g.ranks();
+          if (typeof data.rank === 'number') {
+            await sv.store.put('gameRank', {
+              rank: data.rank,
+              at: sv.now(),
+              ...(typeof data.points === 'number' ? { points: data.points } : {}),
+              ...(typeof data.prize === 'string' ? { prize: data.prize } : {}),
+              ...(typeof data.prizeMb === 'number' ? { prizeMb: data.prizeMb } : {}),
+              ...(data.outsidePrizes === true ? { outsidePrizes: true } : {}),
+            } satisfies GameRank);
+          }
+          await advance(cmd, data);
         }
         return 'done';
       }

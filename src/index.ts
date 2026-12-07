@@ -50,22 +50,16 @@ export default {
         }
         case 'POST /arm':
           return json(await stub.arm());
-        case 'POST /pause':
-          return json(await stub.pause());
-        case 'POST /resume':
-          return json(await stub.resume());
-        case 'POST /run':
-          return json(await stub.runNow());
-        case 'POST /login': {
-          const { number } = await body(request);
-          return json(await stub.requestOtp(String(number ?? '')));
-        }
+        case 'POST /login':
+          return json(await stub.requestOtp());
         case 'POST /verify': {
           const { number, otp } = await body(request);
-          return json(await stub.verifyOtp(String(number ?? ''), String(otp ?? '')));
+          return json(
+            number === undefined
+              ? await stub.verifyPendingOtp(String(otp ?? ''))
+              : await stub.verifyOtp(String(number), String(otp ?? '')),
+          );
         }
-        case 'POST /logout':
-          return json(await stub.logout());
         case 'POST /smoke':
           return json(await stub.smoke());
         case 'POST /telegram/reset':
@@ -78,14 +72,12 @@ export default {
           const { source } = await body(request);
           return json(await stub.setScript(source as string));
         }
-        case 'DELETE /script':
-          return json(await stub.resetScript());
       }
       return json({ error: 'Not found' }, 404);
     } catch (error) {
       const code = error instanceof NcellError ? error.code : undefined;
       // Errors thrown inside a Durable Object arrive as plain Errors; the message is what matters.
-      const status = code === 'BUSY' ? 409 : /Line \d+:|must be|Use a 10-digit|OTP must|No pending OTP|No saved account|Script/.test(errorMessage(error)) ? 400 : 502;
+      const status = code === 'BUSY' ? 409 : /Line \d+:|must be|Use a 10-digit|OTP must|No pending OTP|No saved account|Script|NCELL_NUMBER is not configured/.test(errorMessage(error)) ? 400 : 502;
       return json({ error: errorMessage(error) }, status);
     }
   },

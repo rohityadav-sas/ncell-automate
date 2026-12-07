@@ -5,7 +5,6 @@ import {
   main,
   printStatus,
   runSafeCheck,
-  saveConfig,
   waitForAuth,
 } from './lib.mjs';
 
@@ -15,33 +14,28 @@ function argument(name) {
   return value?.slice(prefix.length);
 }
 
+const mask = (value) => `${value.slice(0, 2)}${'*'.repeat(value.length - 4)}${value.slice(-2)}`;
+
 await main(async () => {
   const config = loadConfig();
   await waitForAuth(config);
 
   const current = await api(config, 'GET', '/status');
-  const forced = argument('number') !== undefined || argument('otp') !== undefined;
+  const forced = process.argv.includes('--force') || argument('otp') !== undefined;
   if (current.account?.account && !forced) {
-    console.log(`Already logged in as ${current.account.account}.`);
+    console.log(`Already logged in as ${mask(current.account.account)}.`);
     printStatus(current);
-    console.log('\nRun `npm run login -- --number=98XXXXXXXX` to log in again.');
+    console.log('\nUse `npm run login -- --force` to request a new OTP.');
     return;
   }
 
-  let number = argument('number') ?? config.number;
-  if (!number) number = await ask('Ncell number (98XXXXXXXX): ');
-  number = number.replace(/\s+/g, '');
-
-  const sent = await api(config, 'POST', '/login', { number });
-  console.log(`OTP sent to ${sent.msisdn ?? number}.`);
+  const sent = await api(config, 'POST', '/login');
+  console.log(`OTP sent to ${mask(sent.msisdn)}.`);
 
   let otp = argument('otp');
   if (!otp) otp = await ask('OTP from SMS: ');
-  await api(config, 'POST', '/verify', { number, otp });
-  console.log('Logged in. The next midnight alarm is armed.');
-
-  config.number = number;
-  saveConfig(config);
+  await api(config, 'POST', '/verify', { otp });
+  console.log(`Logged in as ${mask(sent.msisdn)}. The next midnight alarm is armed.`);
 
   if (!process.argv.includes('--no-smoke')) {
     console.log('');

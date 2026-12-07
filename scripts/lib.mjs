@@ -87,18 +87,47 @@ export function npt(value) {
   }).format(new Date(value))} NPT`;
 }
 
+function duration(ms) {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${seconds}s`;
+  return `${seconds}s`;
+}
+
+function lastRun(status) {
+  const last = status.last;
+  if (!last) return 'never';
+  const steps = `${last.done}/${last.total} steps`;
+  const suffix = last.trigger === 'manual' ? ' (safe check)' : '';
+  if (last.ok) return `ok — ${steps} in ${duration(last.ms)}${suffix}`;
+  if (last.failed) {
+    return `failed — ${steps}, line ${last.failed.line}: ${last.failed.error ?? last.failed.cmd}${suffix}`;
+  }
+  return `failed — ${steps}${last.error ? `, ${last.error}` : ''}${suffix}`;
+}
+
+function weeklyRank(rank) {
+  if (!rank) return 'not collected yet';
+  if (rank.prize) return `#${rank.rank} — ${rank.prize}`;
+  if (rank.outsidePrizes) return `#${rank.rank} — outside prize bands`;
+  return `#${rank.rank}`;
+}
+
 export function printStatus(status) {
   const auth = status.account ?? {};
   console.log(`Account:        ${auth.account ?? 'not logged in'}`);
   if (auth.authenticatedAt) console.log(`Authenticated:  ${npt(auth.authenticatedAt)}`);
-  if (status.paused) {
-    console.log('Scheduler:      paused (send /resume in Telegram)');
-  } else {
-    console.log(`Next run:       ${npt(status.target)}  (${status.targetIso ?? 'not armed'})`);
-  }
+  console.log(`Next script:    ${npt(status.target)}  (${status.targetIso ?? 'not armed'})`);
   console.log(`Alarm:          ${npt(status.alarm)}  (${status.alarmIso ?? 'none'})`);
-  console.log(`Last attempt:   ${status.lastAttemptDate ?? 'never'}`);
-  console.log(`Last success:   ${status.lastSuccessDate ?? 'never'}`);
+  if (status.planClaim) {
+    console.log(`Free 100MB:     claimed ${npt(status.planClaim.at)}`);
+    console.log(`Next claim:     ${npt(status.planClaim.at + 86_400_000)}`);
+  } else {
+    console.log('Free 100MB:     not claimed yet');
+  }
   console.log(`Script:         ${status.customScript ? 'custom' : 'default'}`);
   console.log(`Slice budget:   ${status.maxRequestsPerSlice} requests`);
   if (status.telegram) {
@@ -112,27 +141,13 @@ export function printStatus(status) {
       }`,
     );
   }
-  if (status.planClaim) {
-    console.log(
-      `Plan claim:     ${status.planClaim.planId} at ${npt(status.planClaim.at)} ` +
-        `(next ${npt(status.planClaim.at + 86_400_000)})`,
-    );
-  }
   if (status.run) {
     console.log(
       `In progress:    ${status.run.trigger}, step ${status.run.step}/${status.run.of}`,
     );
   }
-  if (status.last) {
-    console.log(
-      `Last run:       ${status.last.ok ? 'ok' : 'FAILED'} ` +
-        `(${status.last.trigger}, ${status.last.ms} ms)`,
-    );
-    if (status.last.error) console.log(`  Error:   ${status.last.error}`);
-    for (const warning of status.last.warnings ?? []) console.log(`  Warning: ${warning}`);
-  } else {
-    console.log('Last run:       never');
-  }
+  console.log(`Last run:       ${lastRun(status)}`);
+  console.log(`Weekly rank:    ${weeklyRank(status.gameRank)}`);
 }
 
 export function runCommand(command, args, options = {}) {
@@ -203,7 +218,7 @@ export async function waitFor(label, probe, timeoutMs = 60_000, intervalMs = 100
 }
 
 /** After `wrangler secret put`, wait until the deployed Worker accepts the token. */
-export async function waitForAuth(config, timeoutMs = 20_000) {
+export async function waitForAuth(config, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
   while (Date.now() < deadline) {
@@ -321,7 +336,7 @@ export async function setupTelegramBot(config, options = {}) {
       console.warn('  Warning:  could not set the Telegram command menu (commands still work).');
     }
     console.log('\nOpen the pairing link and press Start. Then send:');
-    console.log('  /login 98XXXXXXXX');
+    console.log('  /login');
     console.log('  /otp 123456');
   }
 
@@ -361,14 +376,14 @@ export function printRun(last) {
   }
 }
 
-/** Swap in `game status`, run it, and restore the daily script. Spends no game tokens. */
+/** Swap in `game status` + `game ranks`, run them, and restore the daily script. Spends no game tokens. */
 export async function runSafeCheck(config) {
   const before = await api(config, 'GET', '/status');
   if (before.run) {
     console.log('A run is already in progress; skipping the safe check.');
     return;
   }
-  console.log('Running a safe `game status` check (no tokens are spent)...');
+  console.log('Running a safe `game status` + `game ranks` check (no tokens are spent)...');
   const previous = await api(config, 'GET', '/last');
   await api(config, 'POST', '/smoke');
   const last = await waitForRun(config, previous?.finishedAt ?? 0, 120_000);

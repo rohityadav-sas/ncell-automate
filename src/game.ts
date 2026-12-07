@@ -11,6 +11,72 @@ export interface GameState {
   openedAt: number;
 }
 
+/** The small part of the weekly leaderboard that the status command needs. */
+export interface RankSummary {
+  rank?: number;
+  points?: number;
+  prize?: string;
+  prizeMb?: number;
+  /** True only when a readable prize table exists and the rank falls outside every band. */
+  outsidePrizes?: boolean;
+}
+
+const numberFromText = (value: string | undefined): number | undefined => {
+  if (value === undefined) return undefined;
+  const normalized = value.replaceAll(',', '').trim();
+  if (!/^\d+$/.test(normalized)) return undefined;
+  const number = Number(normalized);
+  return Number.isSafeInteger(number) ? number : undefined;
+};
+
+const rewardMb = (reward: string): number | undefined => {
+  const match = /^(\d+(?:\.\d+)?)\s*(GB|MB)$/i.exec(reward.trim());
+  if (!match) return undefined;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount)) return undefined;
+  return Math.round(amount * (match[2]?.toUpperCase() === 'GB' ? 1024 : 1));
+};
+
+/**
+ * Extract the current weekly rank and its prize band from the leaderboard HTML.
+ * Deliberately minimal: this runs inside a 10 ms CPU budget and never parses the player table.
+ */
+export function parseRanks(html: string): RankSummary {
+  const performanceAt = html.indexOf('Your Performance');
+  if (performanceAt === -1) return {};
+  const performance = html.slice(performanceAt, performanceAt + 5_000);
+  const rank = numberFromText(
+    /class="[^"]*rank-hero(?![\w-])[^"]*"[^>]*>\s*#?([\d,]+)\s*</i.exec(performance)?.[1],
+  );
+  if (rank === undefined) return {};
+  const points = numberFromText(
+    /class="[^"]*font-800[^"]*"[^>]*>\s*([\d,]+)\s*</i.exec(performance)?.[1],
+  );
+  const base = { rank, ...(points === undefined ? {} : { points }) };
+
+  const prizeAt = html.indexOf('Weekly Prize Pool');
+  if (prizeAt === -1) return base;
+  const prizes = html.slice(prizeAt, prizeAt + 15_000);
+  const ranges = [...prizes.matchAll(/>\s*(\d+)\s*-\s*(\d+)\s*</g)].map((match) => ({
+    min: Number(match[1]),
+    max: Number(match[2]),
+  }));
+  const rewards = [...prizes.matchAll(/>\s*(\d+(?:\.\d+)?)\s*(GB|MB)\s*</gi)].map(
+    (match) => `${match[1]}${match[2]?.toUpperCase()}`,
+  );
+  for (let index = 0; index < Math.min(ranges.length, rewards.length); index++) {
+    const range = ranges[index];
+    const prize = rewards[index];
+    if (range === undefined || prize === undefined) continue;
+    if (rank >= range.min && rank <= range.max) {
+      const mb = rewardMb(prize);
+      return { ...base, prize, ...(mb === undefined ? {} : { prizeMb: mb }) };
+    }
+  }
+  if (ranges.length > 0 && rewards.length > 0) return { ...base, outsidePrizes: true };
+  return base;
+}
+
 type Kind = 'standard' | 'reward' | 'math';
 
 const tokenBalance = (value: unknown): number | undefined =>
@@ -172,7 +238,8 @@ export class Game {
   async ranks(): Promise<Json> {
     const response = await this.#send(`${this.base}/ranks.php`, undefined, true);
     if (!response.ok) throw this.#error({}, response.status, 'Leaderboard request failed');
-    return { leaderboard: true, bytes: (await response.text()).length };
+    const html = await response.text();
+    return { leaderboard: true, bytes: html.length, ...parseRanks(html) };
   }
 
   async #claim(path: string, activityId?: number): Promise<Json> {

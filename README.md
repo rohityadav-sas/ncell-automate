@@ -37,14 +37,15 @@ npm run setup
 1. logs you in to Cloudflare with `wrangler login` if needed;
 2. deploys the Worker;
 3. generates a strong `ADMIN_TOKEN` and stores it as a Worker secret;
-4. asks for your Telegram bot token and connects the webhook;
-5. prints a **pairing link** — open it, press **Start**, and the chat pairs itself;
-6. waits while you send `/login 98XXXXXXXX` and `/otp 123456` in Telegram;
-7. runs a safe `game status` check that spends no game tokens;
-8. saves everything except secrets to `.ncell-automate.json` (mode `600`, gitignored).
+4. asks for your Ncell number and saves it as the `NCELL_NUMBER` secret;
+5. asks for your Telegram bot token and connects the webhook;
+6. prints a **pairing link** — open it, press **Start**, and the chat pairs itself;
+7. waits while you send `/login` and `/otp 123456` in Telegram;
+8. runs a safe `game status` + `game ranks` check that spends no game tokens;
+9. saves everything except secrets to `.ncell-automate.json` (mode `600`, gitignored).
 
 You can rerun `npm run setup` at any time. It reuses the existing Worker, Telegram chat and Ncell
-session. If you prefer to enter the Ncell number and OTP in the terminal, use:
+session. If you prefer to enter the OTP in the terminal, use:
 
 ```sh
 npm run setup -- --number=98XXXXXXXX --otp=123456
@@ -56,7 +57,7 @@ npm run setup -- --number=98XXXXXXXX --otp=123456
 |---|---|
 | `--telegram-token=...` | Bot token from @BotFather (otherwise prompt) |
 | `--pair-code=...` | Fixed Telegram pairing code (8–64 chars) |
-| `--number=98XXXXXXXX` | Ncell number to pre-fill |
+| `--number=98XXXXXXXX` | Ncell number for this deployment (saved as a Worker secret) |
 | `--otp=123456` | Complete login without waiting in Telegram |
 | `--url=https://...` | Use an already deployed Worker; skips deploy |
 | `--no-deploy` | Do not deploy; use the saved Worker URL |
@@ -68,34 +69,48 @@ npm run setup -- --number=98XXXXXXXX --otp=123456
 
 ## Telegram bot
 
-After pairing, the bot is the control panel. Send `/help` to see the same list.
+After pairing, the bot is the control panel. Send `/help` to see the same list. This is the complete
+menu; `/start` stays hidden because Telegram pairing links use it.
 
 | Command | Purpose |
 |---|---|
-| `/status` | Account, next run, alarm, progress and last result |
-| `/last` | Full log of the last run |
-| `/run` | Run the daily script now (may spend game tokens) |
-| `/smoke` | Safe `game status` check; spends nothing and restores your script |
-| `/pause` | Stop automatic midnight runs; manual runs still work |
-| `/resume` | Resume automatic runs and re-arm midnight |
+| `/login` | Send an OTP to the number saved at setup |
+| `/otp 123456` | Verify the OTP and arm midnight |
 | `/script` | Show the active `.ncell` script |
 | `/script set` | Replace the script; send the new script as the next message |
-| `/script reset` | Restore the default script |
-| `/cancel` | Cancel a pending script edit |
-| `/login 98XXXXXXXX` | Send an Ncell OTP |
-| `/otp 123456` | Verify the OTP and arm midnight |
-| `/logout` | Clear the saved Ncell session |
-| `/subscribe <id> [category]` | Buy a plan immediately |
-| `/claim` | Show the last free-plan claim and its 24-hour window |
-| `/claim set <plan> [epoch-ms]` | Seed the claim time after a manual purchase |
-| `/arm` | Ensure the next midnight alarm exists |
-| `/unpair` | Disconnect this Telegram chat |
+| `/status` | Account, schedule, last run and weekly rank |
+| `/help` | Show every command |
+
+The script runs only at **00:00 Nepal time**. There is no manual-run command in the bot.
 
 Only **private chats** are accepted. Only one chat can be paired. Every command from another chat is
 rejected before it can spend anything.
 
 The bot reports each script step as it completes. Steps are grouped per slice, so a burst can arrive
 in one message; the run summary arrives at the end.
+
+### `/status`
+
+`/status` reads saved data only; it makes no Ncell requests. Example:
+
+```text
+Account: 98******78
+Script: default
+
+Next script start: 16/01/2027 00:00:00 NPT
+Free 100MB claimed: 15/01/2027 00:10:01 NPT
+Next claim window: 16/01/2027 00:10:01 NPT
+
+Last run: ok — 13/13 steps in 2m 14s
+Weekly rank: #1234 — 100MB
+```
+
+- **Next script start** is the next automatic midnight run.
+- **Free 100MB claimed** is the last successful purchase of plan `1225`; the next claim window opens
+  24 hours later.
+- **Last run** shows the completed steps, duration and failing line when a run fails.
+- **Weekly rank** comes from the last `ncell game ranks` step. It shows `not collected yet` before the
+  first run and `outside prize bands` when the current rank wins nothing this week.
 
 ### Pairing links
 
@@ -105,11 +120,11 @@ in one message; the run summary arrives at the end.
 https://t.me/your_bot?start=1a2b3c4d5e6f7890
 ```
 
-Opening it and pressing **Start** pairs the chat automatically. You can also send `/pair <code>` with
-the code saved in `.ncell-automate.json`.
+Opening it and pressing **Start** pairs the chat automatically. The code is stored in
+`.ncell-automate.json` only so setup can build this link; there is no pairing command.
 
-If you change Telegram accounts, send `/unpair` from the old chat, then pair the new one. To rotate
-the bot token or webhook secret, run `npm run telegram:setup` and use the fresh link it prints.
+To switch Telegram accounts, run `npm run telegram:reset`, then `npm run setup`. To rotate the bot
+token or webhook secret, run `npm run telegram:setup` and use the fresh link it prints.
 
 ## How the schedule works
 
@@ -137,7 +152,7 @@ ncell plans subscribe 1225 --yes
 Plan `1225` is the free 100 MB daily data pack. Ncell only makes it claimable **24 hours after the
 last successful claim**, so the Worker remembers the last claim per plan in Durable Object storage:
 
-- a manual rerun on the same Nepal day skips the claim immediately;
+- a second run on the same Nepal day skips the claim immediately;
 - the next day's run waits for the recorded 24-hour window to reopen, without sending requests while
   it waits;
 - if Ncell is late, only the `plans subscribe` line is retried every **5 seconds**, up to **30
@@ -146,16 +161,8 @@ last successful claim**, so the Worker remembers the last claim per plan in Dura
 - a duplicate purchase (`PSU2003`) counts as success, so a crash or retry cannot buy the plan twice.
 
 Because the plan step is first, the games start after the claim succeeds. If the last claim happened
-at 00:10, tomorrow's claim usually happens around 00:10 as well.
-
-Use `/claim` to inspect the recorded time. After buying the plan manually, seed the real claim time
-so the next automatic run does not try too early:
-
-```text
-/claim set 1225 1767225600000
-```
-
-The number is the purchase time as epoch milliseconds (the example is 01/01/2026 05:45 NPT).
+at 00:10, tomorrow's claim usually happens around 00:10 as well. `/status` shows the exact claim time
+and when the next window opens.
 
 Retry defaults can be changed with Worker vars:
 
@@ -207,11 +214,12 @@ Edit it from Telegram with `/script set`, or edit `daily.ncell` and redeploy. Su
 - `game claim-task <ids>` or `game claim-task all`
 - `game spin|scratch|math --count <n|all> --delay <1.5|2s|3m|1h>`
 - `game status`
-- `game ranks` (confirms the leaderboard loads; does not print the table)
+- `game ranks` (saves the weekly rank and prize band shown by `/status`)
 
 Blank lines and `#` comments are ignored. A typo is rejected when you save the script, not at
 midnight. `plans subscribe` spends Ncell balance; spin, scratch and math spend game tokens. Remove
-steps you do not want, especially if your token balance is low.
+steps you do not want, especially if your token balance is low. There is no reset command; to restore
+the default, edit `daily.ncell` and redeploy, or paste its contents with `/script set`.
 
 ## Free plan design
 
@@ -231,10 +239,10 @@ On the Free plan, exceeding a limit returns an error; it cannot bill you.
 
 ### Why each person deploys their own copy
 
-A deployment stores exactly **one Ncell session**, **one plan-claim record**, and **one Telegram
-chat**. Cloudflare's Free-plan request and Durable Object limits are shared by all Workers in one
-Cloudflare account. If several people deploy into the same account, they share those limits and one
-runaway script can affect everyone.
+A deployment stores exactly **one Ncell session**, **one plan-claim record**, **one weekly rank**, and
+**one Telegram chat**. Cloudflare's Free-plan request and Durable Object limits are shared by all
+Workers in one Cloudflare account. If several people deploy into the same account, they share those
+limits and one runaway script can affect everyone.
 
 The recommended setup is therefore:
 
@@ -249,10 +257,10 @@ Everything the bot does is also available from the command line:
 ```sh
 npm run login    # log in, safe check, arm midnight
 npm run smoke    # safe test; spends nothing
-npm run status   # account, schedule, last result
-npm run run      # full manual run (asks first)
+npm run status   # account, schedule, last result and rank
 ```
 
+`npm run login -- --force` requests a fresh OTP when the saved session is no longer valid.
 `npm run setup -- --no-telegram` is useful if you only want CLI control. `npm run telegram:setup`
 connects or rotates the bot later.
 
@@ -263,6 +271,7 @@ Worker secrets:
 | Secret | Purpose |
 |---|---|
 | `ADMIN_TOKEN` | Protects the HTTP API; generated by setup |
+| `NCELL_NUMBER` | The one Ncell number this deployment logs in to; saved by setup |
 | `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather |
 | `TELEGRAM_WEBHOOK_SECRET` | Rejects forged Telegram webhooks |
 | `TELEGRAM_PAIR_CODE` | One-time code for the first private chat |
@@ -283,10 +292,10 @@ overrides; leave them unset in production.
 
 ## Security and privacy
 
-- The bot token, webhook secret, pairing code and admin token are **Cloudflare secrets**, never
-  committed to the repository.
+- The bot token, webhook secret, pairing code, Ncell number and admin token are **Cloudflare
+  secrets**, never committed to the repository.
 - `.ncell-automate.json` is gitignored and written with mode `600`. It contains the Worker URL, admin
-  token, and Telegram pairing code.
+  token, Telegram pairing code and Ncell number.
 - Only one private Telegram chat can be paired. Commands from every other chat are rejected.
 - The Telegram webhook requires Telegram's `X-Telegram-Bot-Api-Secret-Token` header.
 - OTPs are sent to your private bot chat. Telegram is the trust boundary; if that is not acceptable,
@@ -304,21 +313,21 @@ the webhook and pairing link. `npx wrangler tail` shows Worker logs.
 Create a bot with @BotFather and rerun `npm run setup -- --telegram-token=...`.
 
 **The OTP expired or login failed.**
-Send `/login 98XXXXXXXX` again, then `/otp <new code>`. If the refresh token was revoked, a fresh
-login is required.
+Send `/login` again, then `/otp <new code>`. The number is fixed at setup; to change it, rerun
+`npm run setup -- --number=98XXXXXXXX`. If the refresh token was revoked, a fresh login is required.
 
 **The plan was not claimable.**
 Ncell enforces 24 hours from the last successful claim. The Worker waits for the window and retries
-only the claim line every 5 seconds for up to 30 minutes. Check `/claim` for the recorded time.
+only the claim line every 5 seconds for up to 30 minutes. `/status` shows the recorded claim time.
 
 **A game step fails with `low_balance`.**
 The account does not have enough game tokens for that step. Remove or reduce the step with
-`/script set`, then `/script reset` if you want the default back.
+`/script set`, or edit `daily.ncell` and redeploy.
 
 **The safe check fails.**
-`/smoke` verifies that Cloudflare can reach Ncell and that the game page still has the expected HTML.
-If it fails, check `npm run status` and `npx wrangler tail`. Ncell can change its site or block
-Cloudflare egress IPs.
+`npm run smoke` verifies that Cloudflare can reach Ncell, that the game page still has the expected
+HTML, and that the leaderboard loads. If it fails, check `npm run status` and `npx wrangler tail`.
+Ncell can change its site or block Cloudflare egress IPs.
 
 **Cloudflare says a limit was exceeded.**
 Free-plan limits are account-wide. Wait for the daily reset, or move this deployment to its own
@@ -328,14 +337,14 @@ Cloudflare account. The Worker never enables paid features or overages.
 
 ```sh
 npm run check      # TypeScript
-npm test           # parser, game page, engine, retry and crash fuzz
+npm test           # parser, game page, status formatting, engine, retry and crash fuzz
 npm run test:e2e   # real workerd + Durable Object against fake Ncell/Telegram
 npm run bench      # CPU cost of a math game
 ```
 
-The e2e suite logs in, pairs Telegram, tests pause/resume and script editing, runs the default
-script, checks step reporting, and exercises the midnight path. It uses local fakes and does not
-touch a real Ncell account.
+The e2e suite logs in, pairs Telegram, checks the reduced command surface, edits scripts, waits for
+the scheduled run, checks step reporting and the `/status` dashboard, and exercises rank/prize
+persistence plus the midnight path. It uses local fakes and does not touch a real Ncell account.
 
 For local development:
 
@@ -349,25 +358,24 @@ curl "http://localhost:8787/__scheduled?cron=20+18+*+*+*"
 | File | Purpose |
 |---|---|
 | `src/index.ts` | HTTP routes, Telegram webhook and cron handler |
-| `src/scheduler.ts` | Durable Object: alarms, warm-up, slices, pause/resume, admin/Telegram methods |
-| `src/engine.ts` | Resumable script executor, request budget, crash recovery |
+| `src/scheduler.ts` | Durable Object: alarms, warm-up, slices, admin/Telegram methods |
+| `src/engine.ts` | Resumable script executor, request budget, crash recovery, rank persistence |
 | `src/script.ts` | `.ncell` parser |
 | `src/account.ts` | OTP login, token refresh, plan purchase, encrypted game URL |
-| `src/game.ts` | Game endpoints, cookies, CSRF, redirects |
+| `src/game.ts` | Game endpoints, cookies, CSRF, redirects, leaderboard rank/prize |
 | `src/math.ts` | Safe arithmetic solver (no `eval`) |
-| `src/format.ts` | Telegram/status formatting |
-| `src/telegram.ts` | Webhook verification, pairing, bot commands, command menu |
+| `src/format.ts` | `/status` dashboard and run formatting |
+| `src/telegram.ts` | Webhook verification, pairing, commands, command menu |
 | `src/telegram-api.ts` | Minimal Bot API client |
 | `src/do.ts` | Durable Object lookup |
-| `src/util.ts` | Errors, time-zone helpers |
-| `scripts/setup.mjs` | One-command deploy + Telegram + login + safe check |
+| `src/util.ts` | Errors, time-zone and duration helpers |
+| `scripts/setup.mjs` | One-command deploy + Ncell number + Telegram + login + safe check |
 | `scripts/lib.mjs` | Shared CLI helpers |
 | `scripts/login.mjs` | CLI login, safe check and arm |
 | `scripts/telegram.mjs` | Connect or rotate the Telegram bot |
 | `scripts/telegram-reset.mjs` | Clear the paired Telegram chat |
 | `scripts/status.mjs` | Formatted status |
 | `scripts/smoke.mjs` | Safe no-token live test |
-| `scripts/run.mjs` | Full manual run |
 | `daily.ncell` | Default daily script |
 
 ## License

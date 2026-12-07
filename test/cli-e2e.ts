@@ -80,7 +80,7 @@ try {
   });
   writeFileSync(
     DEV_VARS,
-    `ADMIN_TOKEN=${TOKEN}\nNCELL_API_BASE=http://127.0.0.1:${MOCK_PORT}/api\nNCELL_GAME_BASE=http://127.0.0.1:${MOCK_PORT}/ncellapp/checkin\n`,
+    `ADMIN_TOKEN=${TOKEN}\nNCELL_NUMBER=9812345678\nNCELL_API_BASE=http://127.0.0.1:${MOCK_PORT}/api\nNCELL_GAME_BASE=http://127.0.0.1:${MOCK_PORT}/ncellapp/checkin\n`,
   );
   writeFileSync(
     CONFIG,
@@ -111,14 +111,15 @@ try {
   }
   if (!up) throw new Error(`wrangler dev did not start:\n${workerLog.slice(-6000)}`);
 
-  const loginOut = await ok('login.mjs', ['--number=9812345678', '--otp=123456']);
+  const loginOut = await ok('login.mjs', ['--otp=123456']);
   assert.match(loginOut, /Logged in/);
-  assert.match(loginOut, /Next run:.*00:00:00 NPT/);
+  assert.match(loginOut, /Next script:.*00:00:00 NPT/);
   console.log('login script ok');
 
   const statusOut = await ok('status.mjs');
   assert.match(statusOut, /Account:\s+9812345678/);
-  assert.match(statusOut, /Next run:.*00:00:00 NPT/);
+  assert.match(statusOut, /Next script:.*00:00:00 NPT/);
+  assert.match(statusOut, /Weekly rank:\s+not collected yet|Weekly rank:\s+#/);
   console.log('status script ok');
 
   const smokeOut = await ok('smoke.mjs');
@@ -130,15 +131,10 @@ try {
     })
   ).json()) as { custom: boolean };
   assert.equal(script.custom, false, 'smoke restored the default script');
+  const afterSmoke = await ok('status.mjs');
+  assert.match(afterSmoke, /Last run:\s+never/);
+  assert.match(afterSmoke, /Weekly rank:\s+#1234 — 100MB/);
   console.log('smoke script ok');
-
-  const runOut = await ok('run.mjs', ['--yes']);
-  assert.match(runOut, /Run ok/);
-  assert.match(runOut, /line 14:/);
-  assert.equal(mock.counts.mathStart, 1);
-  console.log(
-    `run script ok (${mock.counts.requests} requests, math ${mock.counts.mathStart}, tokens left ${mock.tokens})`,
-  );
 } finally {
   stop(worker);
   server.close();

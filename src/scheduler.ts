@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import defaultScript from '../daily.ncell';
-import { Accounts, DEFAULT_API, DEFAULT_GAME, DEFAULT_PLAN_CATEGORY, type Fetcher, type Session } from './account';
+import { Accounts, DEFAULT_API, DEFAULT_GAME, type Fetcher, type Session } from './account';
 import {
   MAX_PLAN_WAIT_MS,
   PLAN_RETRY_DELAY_MS,
@@ -9,12 +9,13 @@ import {
   freshCursor,
   type Cursor,
   type Entry,
+  type GameRank,
   type PlanClaim,
   type RunMeta,
   type Services,
   type Store,
 } from './engine';
-import { formatRunSummary, formatStep } from './format';
+import { formatRunSummary, formatStep, maskNumber } from './format';
 import { Game, type GameState } from './game';
 import { parseScript } from './script';
 import { sendTelegram } from './telegram-api';
@@ -129,8 +130,12 @@ export class Scheduler extends DurableObject<Env> {
 
   // ---------------------------------------------------------------- admin (RPC from the Worker)
 
-  requestOtp(number: string) {
+  requestOtp() {
     return this.#serial(async () => {
+      const number = this.env.NCELL_NUMBER;
+      if (number === undefined || number.trim() === '') {
+        throw new NcellError('NCELL_NUMBER is not configured; rerun setup', 'NO_NUMBER');
+      }
       // Drop any game session belonging to the previous account.
       await this.ctx.storage.delete('game');
       return this.#services(4).accounts.requestOtp(number);
@@ -146,7 +151,7 @@ export class Scheduler extends DurableObject<Env> {
     return this.#serial(async () => {
       const session = await this.ctx.storage.get<Session>('session');
       const number = session?.pendingMsisdn;
-      if (!number) throw new NcellError('No pending OTP; send /login 98XXXXXXXX first', 'NO_PENDING_LOGIN');
+      if (!number) throw new NcellError('No pending OTP; send /login first', 'NO_PENDING_LOGIN');
       return this.#verifyOtp(number, otp);
     });
   }
@@ -155,22 +160,15 @@ export class Scheduler extends DurableObject<Env> {
     const previous = await this.ctx.storage.get<Session>('session');
     const result = await this.#services(4).accounts.verifyOtp(number, otp);
     await this.ctx.storage.delete('game');
-    // A plan claim belongs to one MSISDN; a different account must not inherit it.
-    if (previous?.account?.msisdn !== result.msisdn) await this.ctx.storage.delete('planClaim');
+    // Saved data belongs to one MSISDN; a different account must not inherit it.
+    if (previous?.account?.msisdn !== result.msisdn) {
+      await this.ctx.storage.delete('planClaim');
+      await this.ctx.storage.delete('gameRank');
+      await this.ctx.storage.delete('lastCheck');
+    }
     // Arm the next midnight alarm immediately: no separate /arm call needed.
     await this.#arm();
     return result;
-  }
-
-  logout() {
-    return this.#serial(async () => {
-      if (await this.ctx.storage.get('run')) throw new NcellError('A run is in progress', 'BUSY');
-      await this.ctx.storage.delete('session');
-      await this.ctx.storage.delete('game');
-      await this.ctx.storage.delete('planClaim');
-      await this.ctx.storage.delete('scriptDraft');
-      return { loggedOut: true };
-    });
   }
 
   // ---------------------------------------------------------------- Telegram
@@ -188,15 +186,6 @@ export class Scheduler extends DurableObject<Env> {
       }
       await this.ctx.storage.put('telegramChat', chatId);
       return { paired: true as const };
-    });
-  }
-
-  unpairTelegram(chatId: number) {
-    return this.#serial(async () => {
-      const existing = await this.ctx.storage.get<number>('telegramChat');
-      if (existing !== chatId) return { unpaired: false };
-      await this.ctx.storage.delete('telegramChat');
-      return { unpaired: true };
     });
   }
 
@@ -276,7 +265,7 @@ export class Scheduler extends DurableObject<Env> {
     }
   }
 
-  /** Safe `game status` run: swaps the script temporarily and always restores it on finish. */
+  /** Safe `game status` + `game ranks` run: swaps the script temporarily and always restores it. */
   smoke() {
     return this.#serial(async () => {
       if (await this.ctx.storage.get('run')) throw new NcellError('A run is in progress', 'BUSY');
@@ -296,7 +285,7 @@ export class Scheduler extends DurableObject<Env> {
         custom === undefined ? { default: true } : { source: custom },
       );
       try {
-        await this.ctx.storage.put('script', 'ncell game status');
+        await this.ctx.storage.put('script', 'ncell game status\nncell game ranks');
         const steps = await this.#start('manual', nptDateKey(Date.now()));
         await this.ctx.storage.setAlarm(Date.now());
         return { started: true, steps };
@@ -337,14 +326,6 @@ export class Scheduler extends DurableObject<Env> {
     return this.#serial(() => this.#saveScript(source));
   }
 
-  resetScript() {
-    return this.#serial(async () => {
-      await this.ctx.storage.delete('script');
-      await this.ctx.storage.delete('scriptDraft');
-      return { custom: false, steps: parseScript(defaultScript).length };
-    });
-  }
-
   /** Telegram: `/script set` opens a short edit window; the next plain message is the script. */
   prepareScriptEdit(chatId: number) {
     return this.#serial(async () => {
@@ -381,13 +362,22 @@ export class Scheduler extends DurableObject<Env> {
   }
 
   last() {
-    return this.ctx.storage.get<LastRun>('last').then((last) => last ?? null);
+    return this.#serial(async () => {
+      const s = this.ctx.storage;
+      const [last, check] = await Promise.all([
+        s.get<LastRun>('last'),
+        s.get<LastRun>('lastCheck'),
+      ]);
+      if (last === undefined) return check ?? null;
+      if (check === undefined) return last;
+      return check.finishedAt > last.finishedAt ? check : last;
+    });
   }
 
   status() {
     return this.#serial(async () => {
       const s = this.ctx.storage;
-      const [account, target, alarm, attempt, success, run, cursor, last, maxReq, custom, planClaim, paused, telegramChat] =
+      const [account, target, alarm, attempt, success, run, cursor, last, maxReq, custom, planClaim, gameRank, telegramChat] =
         await Promise.all([
           this.#services(1).accounts.status(),
           s.get<number>('target'),
@@ -400,11 +390,15 @@ export class Scheduler extends DurableObject<Env> {
           s.get<number>('maxReq'),
           s.get<string>('script'),
           s.get<PlanClaim>('planClaim'),
-          s.get<boolean>('paused'),
+          s.get<GameRank>('gameRank'),
           s.get<number>('telegramChat'),
         ]);
+      const log = last?.log ?? [];
+      const failed = log.find((entry) => !entry.ok);
+      const configuredNumber = this.env.NCELL_NUMBER;
       return {
         account,
+        configuredNumber: configuredNumber ? maskNumber(configuredNumber) : null,
         target: target ?? null,
         targetIso: target ? new Date(target).toISOString() : null,
         alarm,
@@ -413,12 +407,12 @@ export class Scheduler extends DurableObject<Env> {
         lastSuccessDate: success ?? null,
         maxRequestsPerSlice: maxReq ?? MAX_REQ_DEFAULT,
         customScript: custom !== undefined,
-        paused: paused === true,
         telegram: {
           configured: Boolean(this.env.TELEGRAM_BOT_TOKEN),
           paired: telegramChat !== undefined,
         },
         planClaim: planClaim ?? null,
+        gameRank: gameRank ?? null,
         run: run
           ? {
               dateKey: run.dateKey,
@@ -442,7 +436,21 @@ export class Scheduler extends DurableObject<Env> {
                 : null,
             }
           : null,
-        last: last ? { ok: last.ok, trigger: last.trigger, dateKey: last.dateKey, ms: last.finishedAt - last.startedAt, error: last.error, warnings: last.warnings } : null,
+        last: last
+          ? {
+              ok: last.ok,
+              trigger: last.trigger,
+              dateKey: last.dateKey,
+              ms: last.finishedAt - last.startedAt,
+              done: log.filter((entry) => entry.ok).length,
+              total: last.total ?? log.length,
+              error: last.error,
+              failed: failed
+                ? { line: failed.line, cmd: failed.cmd, error: failed.error }
+                : null,
+              warnings: last.warnings,
+            }
+          : null,
       };
     });
   }
@@ -452,61 +460,10 @@ export class Scheduler extends DurableObject<Env> {
     return this.#serial(() => this.#arm());
   }
 
-  /** Stop automatic midnight runs. A run already in progress is allowed to finish. */
-  pause() {
-    return this.#serial(async () => {
-      const s = this.ctx.storage;
-      await s.put('paused', true);
-      const run = await s.get<RunMeta>('run');
-      if (!run) {
-        await s.delete('target');
-        await s.deleteAlarm();
-      }
-      return { paused: true, runInProgress: run !== undefined, alarm: await s.getAlarm() };
-    });
-  }
-
-  /** Resume automatic midnight runs and re-arm the next one. */
-  resume() {
-    return this.#serial(async () => {
-      const s = this.ctx.storage;
-      await s.delete('paused');
-      const run = await s.get<RunMeta>('run');
-      if (run) {
-        if ((await s.getAlarm()) === null) await s.setAlarm(Date.now());
-        return { paused: false, runInProgress: true, target: null, alarm: await s.getAlarm() };
-      }
-      await s.delete('target');
-      const target = newTarget(this.env, Date.now());
-      await s.put('target', target);
-      await s.setAlarm(Math.max(target - PREWARM_MS, Date.now() + 1000));
-      return {
-        paused: false,
-        runInProgress: false,
-        target,
-        targetIso: new Date(target).toISOString(),
-        alarm: await s.getAlarm(),
-      };
-    });
-  }
-
   async #arm() {
     const s = this.ctx.storage;
     const now = Date.now();
     const run = await s.get<RunMeta>('run');
-    if ((await s.get<boolean>('paused')) === true) {
-      if (!run) {
-        await s.delete('target');
-        await s.deleteAlarm();
-      }
-      return {
-        target: null,
-        targetIso: null,
-        alarm: await s.getAlarm(),
-        paused: true,
-        runInProgress: run !== undefined,
-      };
-    }
     let target = await s.get<number>('target');
     if (target === undefined || target < now - 12 * 3_600_000) {
       target = newTarget(this.env, now);
@@ -518,29 +475,8 @@ export class Scheduler extends DurableObject<Env> {
       target,
       targetIso: new Date(target).toISOString(),
       alarm: await s.getAlarm(),
-      paused: false,
       runInProgress: run !== undefined,
     };
-  }
-
-  /** Manual run (starts immediately; progress via status/last). */
-  runNow() {
-    return this.#serial(async () => {
-      if (await this.ctx.storage.get('run')) throw new NcellError('A run is already in progress', 'BUSY');
-      if (!(await this.#services(1).accounts.status()).account) throw new NcellError('No saved account. Log in first', 'NOT_LOGGED_IN');
-      const dateKey = nptDateKey(Date.now());
-      const steps = await this.#start('manual', dateKey);
-      await this.ctx.storage.setAlarm(Date.now());
-      return { started: true, dateKey, steps };
-    });
-  }
-
-  /** One-off plan purchase from Telegram; independent of the daily script. */
-  subscribeNow(planId: string, category?: number) {
-    return this.#serial(async () => {
-      if (await this.ctx.storage.get('run')) throw new NcellError('A run is in progress', 'BUSY');
-      return this.#services(5).accounts.subscribe(planId, category ?? DEFAULT_PLAN_CATEGORY);
-    });
   }
 
   /** Admin/debug: the last successful plan claim persisted across runs. */
@@ -569,11 +505,6 @@ export class Scheduler extends DurableObject<Env> {
     return this.#serial(async () => {
       const s = this.ctx.storage;
       const run = await s.get<RunMeta>('run');
-      if ((await s.get<boolean>('paused')) === true && !run) {
-        await s.deleteAlarm();
-        await s.delete('target');
-        return { action: 'paused' };
-      }
       await this.#arm();
       const dateKey = nptDateKey(Date.now());
       if (run) {
@@ -582,7 +513,6 @@ export class Scheduler extends DurableObject<Env> {
         return { action: 'resumed' };
       }
       if ((await s.get<string>('attempt')) === dateKey) return { action: 'nothing' };
-      if ((await s.get<boolean>('paused')) === true) return { action: 'paused' };
       await this.#start('cron', dateKey);
       await s.setAlarm(Date.now());
       return { action: 'late-run' };
@@ -629,19 +559,14 @@ export class Scheduler extends DurableObject<Env> {
       warnings: run.warnings,
       log: run.log,
     };
-    await s.put('last', last);
+    await s.put(smoke ? 'lastCheck' : 'last', last);
     if (outcome.ok && run.trigger !== 'manual') await s.put('success', run.dateKey);
     await s.delete('run');
     await s.delete('cursor');
     await s.delete('inslice');
-    if ((await s.get<boolean>('paused')) === true) {
-      await s.delete('target');
-      await s.deleteAlarm();
-    } else {
-      const target = nextMidnightNpt(Date.now() + 1000);
-      await s.put('target', target);
-      await s.setAlarm(Math.max(target - PREWARM_MS, Date.now() + 1000));
-    }
+    const target = nextMidnightNpt(Date.now() + 1000);
+    await s.put('target', target);
+    await s.setAlarm(Math.max(target - PREWARM_MS, Date.now() + 1000));
     await this.#telegram(formatRunSummary(run, outcome, smoke));
     if (run.trigger !== 'manual' && (!outcome.ok || run.warnings.length > 0)) {
       await this.#notify(
@@ -695,11 +620,6 @@ export class Scheduler extends DurableObject<Env> {
   /** No run in progress: this is the midnight alarm, either the early one (warm-up) or the exact-time one. */
   async #midnight(): Promise<void> {
     const s = this.ctx.storage;
-    if ((await s.get<boolean>('paused')) === true) {
-      await s.deleteAlarm();
-      await s.delete('target');
-      return;
-    }
     let target = await s.get<number>('target');
     if (target === undefined || target < Date.now() - 12 * 3_600_000) {
       target = newTarget(this.env, Date.now());
@@ -717,12 +637,6 @@ export class Scheduler extends DurableObject<Env> {
       return;
     }
     while (Date.now() < target) await sleep(Math.min(1000, target - Date.now()));
-
-    if ((await s.get<boolean>('paused')) === true) {
-      await s.deleteAlarm();
-      await s.delete('target');
-      return;
-    }
 
     const dateKey = nptDateKey(target);
     if ((await s.get<string>('attempt')) === dateKey) {
@@ -748,10 +662,7 @@ export class Scheduler extends DurableObject<Env> {
         console.error('[ncell] alarm failed:', errorMessage(error));
         const run = await s.get<RunMeta>('run');
         if (run) await this.#finish(run, { ok: false, error: errorMessage(error) });
-        else if ((await s.get<boolean>('paused')) === true) {
-          await s.delete('target');
-          await s.deleteAlarm();
-        } else {
+        else {
           const next = nextMidnightNpt(Date.now() + 1000);
           await s.put('target', next);
           await s.setAlarm(Math.max(next - PREWARM_MS, Date.now() + 1000));

@@ -98,43 +98,55 @@ const state = mkdtempSync(join(tmpdir(), 'ncell-e2e-'));
 let worker: ChildProcess | undefined;
 
 try {
-  // ---- A: security + login + manual run of the default script
-  worker = await startWorker(join(state, 'a'), '');
+  // ---- 0: without the setup number, login is refused with a clear error
+  worker = await startWorker(join(state, 'no-number'), '');
+  const noNumber = await call('POST', '/login');
+  assert.equal(noNumber.status, 400);
+  assert.match(noNumber.json.error, /NCELL_NUMBER is not configured/);
+  console.log('0 ok: missing NCELL_NUMBER refused');
+  stop(worker);
+  worker = undefined;
+  await new Promise((r) => setTimeout(r, 1500));
+
+  // ---- A: security, login, and the reduced admin API
+  worker = await startWorker(join(state, 'a'), 'NCELL_NUMBER=9812345678\n');
   assert.equal((await fetch(`http://127.0.0.1:${WORKER_PORT}/status`)).status, 401);
   assert.equal((await call('PUT', '/script', { source: 'ncell game spinn' })).status, 400);
-  assert.equal((await call('POST', '/run')).status, 400, 'run without login is refused');
-  assert.equal((await call('POST', '/login', { number: '9812345678' })).json.otpRequested, true);
-  assert.equal((await call('POST', '/verify', { number: '9812345678', otp: '000000' })).status, 502);
-  assert.equal((await call('POST', '/verify', { number: '9812345678', otp: '123456' })).json.loggedIn, true);
-  const started = await call('POST', '/run');
-  assert.equal(started.json.started, true);
-  const last = await waitFor('manual run', async () => (await call('GET', '/last')).json ?? undefined, 60_000);
-  assert.equal(last.ok, true, JSON.stringify(last.log.filter((e: any) => !e.ok)));
-  assert.equal(last.log.length, 13);
-  assert.equal(mock.counts.subscribe, 1);
-  assert.equal(mock.counts.mathStart, 1);
-  assert.equal(mock.counts.scratch, 4);
-  assert.ok(mock.tokens < 25);
-  console.log(`A ok: manual run finished (${last.finishedAt - last.startedAt} ms, ${mock.counts.requests} requests, math games ${mock.counts.mathStart}, tokens left ${mock.tokens})`);
-
-  // /logout clears the account and is refused while a run is active.
-  assert.equal((await call('POST', '/logout')).json.loggedOut, true);
-  assert.equal((await call('GET', '/status')).json.account.account, undefined);
+  assert.equal((await call('POST', '/run')).status, 404, 'manual runs are removed');
+  assert.equal((await call('POST', '/pause')).status, 404, 'pause is removed');
+  assert.equal((await call('POST', '/resume')).status, 404, 'resume is removed');
+  assert.equal((await call('POST', '/logout')).status, 404, 'logout is removed');
+  assert.equal((await call('POST', '/login')).json.otpRequested, true);
+  assert.equal((await call('POST', '/verify', { otp: '000000' })).status, 502);
+  assert.equal((await call('POST', '/verify', { otp: '123456' })).json.loggedIn, true);
+  const statusA = (await call('GET', '/status')).json;
+  assert.equal(statusA.account.account, '9812345678');
+  assert.equal(statusA.configuredNumber, '98******78');
+  assert.ok(statusA.target > Date.now(), 'midnight armed');
+  assert.equal(statusA.planClaim, null);
+  assert.equal(statusA.gameRank, null);
+  assert.equal(statusA.last, null);
+  console.log('A ok: login and reduced admin API');
   stop(worker);
   worker = undefined;
   await new Promise((r) => setTimeout(r, 1500));
 
   // ---- B: the midnight path (warm-up alarm -> exact-time alarm -> slice chain), target = now + 32 s
   mock = new MockNcell(mock.apiBase, mock.gameBase);
-  worker = await startWorker(join(state, 'b'), 'NCELL_TEST_TARGET_IN_MS=32000\n');
-  await call('POST', '/login', { number: '9812345678' });
-  await call('POST', '/verify', { number: '9812345678', otp: '123456' });
+  worker = await startWorker(join(state, 'b'), 'NCELL_NUMBER=9812345678\nNCELL_TEST_TARGET_IN_MS=32000\n');
+  await call('POST', '/login');
+  await call('POST', '/verify', { otp: '123456' });
   mock.accessExpired = true; // the warm-up must also handle an expired token (refresh once)
   const armed = (await call('POST', '/arm')).json;
   console.log(`B armed: target in ${armed.target - Date.now()} ms`);
   const last2 = await waitFor('midnight run', async () => (await call('GET', '/last')).json ?? undefined, 120_000);
   assert.equal(last2.trigger, 'alarm');
   assert.equal(last2.ok, true, JSON.stringify(last2.log.filter((e: any) => !e.ok)));
+  assert.equal(last2.log.length, 13);
+  assert.equal(mock.counts.subscribe, 1);
+  assert.equal(mock.counts.mathStart, 1);
+  assert.equal(mock.counts.scratch, 4);
+  assert.ok(mock.tokens < 25);
   const offset = (mock.checkinAt as number) - armed.target;
   assert.ok(offset >= 0 && offset < 1500, `first check-in ${offset} ms after the target`);
   assert.equal(mock.counts.pages, 1, 'game page opened once (warm-up); the run reused that session');
@@ -150,7 +162,34 @@ try {
     10_000,
   );
   assert.equal(status.lastSuccessDate !== null, true);
-  console.log(`B ok: first check-in ${offset} ms after the target; page opened ${mock.counts.pages}x; refreshes ${mock.counts.refresh}; run took ${last2.finishedAt - last2.startedAt} ms`);
+  assert.equal(status.last.ok, true);
+  assert.equal(status.last.done, 13);
+  assert.equal(status.last.total, 13);
+  assert.equal(status.last.failed, null);
+  assert.equal(status.gameRank.rank, 1234);
+  assert.equal(status.gameRank.points, 4560);
+  assert.equal(status.gameRank.prize, '100MB');
+  assert.equal(status.gameRank.prizeMb, 100);
+  assert.equal(status.planClaim.planId, '1225');
+  assert.ok(status.planClaim.at >= last2.startedAt && status.planClaim.at <= last2.finishedAt);
+
+  // A safe check updates the leaderboard but must not hide the scheduled run on /status.
+  assert.equal((await call('POST', '/smoke')).json.started, true);
+  const check = await waitFor(
+    'safe check',
+    async () => {
+      const value = (await call('GET', '/last')).json;
+      return value?.trigger === 'manual' ? value : undefined;
+    },
+    30_000,
+  );
+  assert.equal(check.ok, true);
+  assert.equal(check.log.length, 2);
+  const afterCheck = (await call('GET', '/status')).json;
+  assert.equal(afterCheck.last.trigger, 'alarm');
+  assert.equal(afterCheck.last.done, 13);
+  assert.equal(afterCheck.gameRank.rank, 1234);
+  console.log(`B ok: first check-in ${offset} ms after the target; page opened ${mock.counts.pages}x; refreshes ${mock.counts.refresh}; run took ${last2.finishedAt - last2.startedAt} ms; rank #${status.gameRank.rank} (${status.gameRank.prize})`);
   stop(worker);
   worker = undefined;
   await new Promise((r) => setTimeout(r, 1500));
@@ -160,17 +199,16 @@ try {
   mock.planLookupFailures = 2;
   worker = await startWorker(
     join(state, 'c'),
-    'PLAN_RETRY_MS=100\nPLAN_RETRY_WINDOW_MS=5000\n',
+    'NCELL_NUMBER=9812345678\nNCELL_TEST_TARGET_IN_MS=15000\nPLAN_RETRY_MS=100\nPLAN_RETRY_WINDOW_MS=5000\n',
   );
-  await call('POST', '/login', { number: '9812345678' });
-  await call('POST', '/verify', { number: '9812345678', otp: '123456' });
+  await call('POST', '/login');
+  await call('POST', '/verify', { otp: '123456' });
   assert.equal(
     (await call('PUT', '/script', { source: 'ncell plans subscribe 1225\nncell game status' })).status,
     200,
   );
-  const startedC = await call('POST', '/run');
-  assert.equal(startedC.json.started, true);
   const last3 = await waitFor('retrying plan run', async () => (await call('GET', '/last')).json ?? undefined, 30_000);
+  assert.equal(last3.trigger, 'alarm');
   assert.equal(last3.ok, true, JSON.stringify(last3.log.filter((e: any) => !e.ok)));
   assert.equal(last3.log.length, 2);
   assert.equal(last3.log[0].info.attempts, 2);

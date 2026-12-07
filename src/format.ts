@@ -1,20 +1,26 @@
 import type { Entry } from './engine';
-import { DAY_MS, formatNpt, isObj } from './util';
+import { DAY_MS, formatDuration, formatNpt, isObj } from './util';
 
 export interface StatusLike {
   account?: { account?: string; authenticatedAt?: string };
   target: number | null;
-  targetIso: string | null;
-  alarm: number | null;
-  alarmIso: string | null;
-  lastAttemptDate: string | null;
-  lastSuccessDate: string | null;
-  maxRequestsPerSlice: number;
+  targetIso?: string | null;
+  alarm?: number | null;
+  alarmIso?: string | null;
+  lastAttemptDate?: string | null;
+  lastSuccessDate?: string | null;
+  maxRequestsPerSlice?: number;
   customScript: boolean;
-  paused?: boolean;
   telegram?: { configured: boolean; paired: boolean };
   planClaim: { planId: string; at: number } | null;
-  run: {
+  gameRank?: {
+    rank: number;
+    points?: number;
+    prize?: string;
+    prizeMb?: number;
+    outsidePrizes?: boolean;
+  } | null;
+  run?: {
     dateKey: string;
     trigger: string;
     step: number;
@@ -36,21 +42,12 @@ export interface StatusLike {
     trigger: string;
     dateKey: string;
     ms: number;
+    done: number;
+    total: number;
     error?: string;
+    failed?: { line: number; cmd: string; error?: string } | null;
     warnings: string[];
   } | null;
-}
-
-export interface LastRunLike {
-  ok: boolean;
-  trigger: string;
-  dateKey: string;
-  startedAt: number;
-  finishedAt: number;
-  total?: number;
-  error?: string;
-  warnings: string[];
-  log: Entry[];
 }
 
 /** 9812345678 -> 98******78 */
@@ -73,7 +70,7 @@ export function describeInfo(info: unknown): string {
   if (info.already === true) parts.push('already active');
   if (typeof info.attempts === 'number' && info.attempts > 0) parts.push(`retries: ${info.attempts}`);
   if (typeof info.nextClaimAt === 'number') parts.push(`next claim: ${formatNpt(info.nextClaimAt)}`);
-  for (const key of ['tokens', 'claimed', 'failed', 'games', 'tasks', 'rank', 'points', 'stop']) {
+  for (const key of ['tokens', 'claimed', 'failed', 'games', 'tasks', 'rank', 'points', 'prize', 'stop']) {
     if (info[key] !== undefined) parts.push(`${key}: ${String(info[key])}`);
   }
   if (Array.isArray(info.results)) {
@@ -118,62 +115,39 @@ export function formatRunSummary(
 
 export function formatStatus(status: StatusLike): string {
   const account = status.account?.account;
+  const claim = status.planClaim;
   const lines = [
-    `📱 Account: ${account ? maskNumber(account) : 'not logged in'}`,
-    status.paused
-      ? '⏸ Automatic runs: paused (send /resume)'
-      : `⏰ Next run: ${status.target ? formatNpt(status.target) : 'not armed'}`,
-    `🚨 Alarm: ${status.alarm ? formatNpt(status.alarm) : 'none'}`,
-    `📜 Script: ${status.customScript ? 'custom' : 'default'}`,
-    `⚙️ Slice budget: ${status.maxRequestsPerSlice} requests`,
-    `📅 Last success: ${status.lastSuccessDate ?? 'never'}`,
+    `Account: ${account ? maskNumber(account) : 'not logged in'}`,
+    `Script: ${status.customScript ? 'custom' : 'default'}`,
+    '',
+    `Next script start: ${status.target ? formatNpt(status.target) : 'not armed'}`,
+    `Free 100MB claimed: ${claim ? formatNpt(claim.at) : 'not yet'}`,
+    `Next claim window: ${claim ? formatNpt(claim.at + DAY_MS) : 'not yet'}`,
+    '',
+    formatLastRun(status.last),
+    formatRank(status.gameRank ?? null),
   ];
-  if (status.planClaim) {
-    lines.push(
-      `🎁 Plan ${status.planClaim.planId}: claimed ${formatNpt(status.planClaim.at)}; next ${formatNpt(
-        status.planClaim.at + DAY_MS,
-      )}`,
-    );
-  }
-  if (status.run) {
-    lines.push(`🏃 Running: ${status.run.trigger}, step ${status.run.step}/${status.run.of}`);
-    if (status.run.planWait) {
-      lines.push(
-        `⏳ Plan ${status.run.planWait.plan}: waiting until ${formatNpt(status.run.planWait.until)}`,
-      );
-    }
-    if (status.run.retry) {
-      lines.push(
-        `🔁 Plan ${status.run.retry.plan}: retry ${status.run.retry.attempts}, last: ${
-          status.run.retry.lastError ?? status.run.retry.lastCode ?? 'unknown'
-        }`,
-      );
-    }
-  }
-  if (status.last) {
-    lines.push(
-      `📊 Last run: ${status.last.ok ? 'ok' : 'FAILED'} (${status.last.trigger}, ${Math.round(
-        status.last.ms / 1000,
-      )}s)`,
-    );
-    if (status.last.error) lines.push(`   ${status.last.error}`);
-  }
+  if (status.run) lines.push(`Running: step ${status.run.step}/${status.run.of}`);
   return lines.join('\n');
 }
 
-export function formatLast(last: LastRunLike): string {
-  const total = last.total ?? last.log.length;
-  const seconds = Math.max(0, (last.finishedAt - last.startedAt) / 1000).toFixed(1);
-  const lines = [
-    `${last.ok ? '✅ Run ok' : '❌ Run FAILED'} — ${last.trigger}, ${seconds}s`,
-    `Date: ${last.dateKey}`,
-  ];
-  if (last.error) lines.push(`Error: ${last.error}`);
-  for (const warning of last.warnings) lines.push(`Warning: ${warning}`);
-  if (last.log.length > 0) {
-    lines.push('');
-    for (const [index, entry] of last.log.entries()) lines.push(formatStep(entry, index + 1, total));
-  }
-  const text = lines.join('\n');
-  return text.length > 4000 ? `${text.slice(0, 3997)}...` : text;
+function formatLastRun(last: StatusLike['last']): string {
+  if (last === null) return 'Last run: never';
+  const steps = `${last.done}/${last.total} steps`;
+  const suffix = last.trigger === 'manual' ? ' (safe check)' : '';
+  if (last.ok) return `Last run: ok — ${steps} in ${formatDuration(last.ms)}${suffix}`;
+  const failed = last.failed;
+  const detail = failed
+    ? `, line ${failed.line}: ${(failed.error ?? failed.cmd).slice(0, 120)}`
+    : last.error
+      ? `, ${last.error.slice(0, 120)}`
+      : '';
+  return `Last run: failed — ${steps}${detail}${suffix}`;
+}
+
+function formatRank(rank: StatusLike['gameRank']): string {
+  if (rank === undefined || rank === null) return 'Weekly rank: not collected yet';
+  if (rank.prize !== undefined) return `Weekly rank: #${rank.rank} — ${rank.prize}`;
+  if (rank.outsidePrizes === true) return `Weekly rank: #${rank.rank} — outside prize bands`;
+  return `Weekly rank: #${rank.rank}`;
 }

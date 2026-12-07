@@ -1,4 +1,5 @@
-// End-to-end for the Telegram webhook, pairing, login, step logs and safe check.
+// End-to-end for the Telegram webhook: pairing, the reduced command surface, login, script editing,
+// step logs, the midnight run and the /status dashboard.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -15,9 +16,11 @@ const OTHER_CHAT = 987654321;
 const NCELL_PORT = 8841;
 const TELEGRAM_PORT = 8842;
 const WORKER_PORT = 8843;
+const RUN_AFTER_MS = 3_600_000;
 const DEV_VARS = join(process.cwd(), '.dev.vars');
 const devVarsBackup = existsSync(DEV_VARS) ? readFileSync(DEV_VARS, 'utf8') : undefined;
 const state = mkdtempSync(join(tmpdir(), 'ncell-telegram-e2e-'));
+const DEFAULT_SCRIPT = readFileSync(join(process.cwd(), 'daily.ncell'), 'utf8');
 
 interface TelegramMessage {
   chat_id: number;
@@ -146,6 +149,21 @@ async function reply(chatId: number, match: RegExp, start = messages.length, ms 
   );
 }
 
+async function admin(path: string): Promise<any> {
+  const response = await fetch(`http://127.0.0.1:${WORKER_PORT}${path}`, {
+    headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+  });
+  return response.json();
+}
+
+/** Local-only test endpoint enabled by `wrangler dev --test-scheduled`, like the 00:05 cron. */
+async function triggerScheduled(): Promise<void> {
+  const response = await fetch(
+    `http://127.0.0.1:${WORKER_PORT}/__scheduled?cron=${encodeURIComponent('20 18 * * *')}`,
+  );
+  assert.equal(response.status, 200);
+}
+
 try {
   await new Promise<void>((resolve, reject) => {
     ncellServer.once('error', reject);
@@ -160,19 +178,20 @@ try {
     DEV_VARS,
     [
       `ADMIN_TOKEN=${ADMIN_TOKEN}`,
+      'NCELL_NUMBER=9812345678',
       `NCELL_API_BASE=http://127.0.0.1:${NCELL_PORT}/api`,
       `NCELL_GAME_BASE=http://127.0.0.1:${NCELL_PORT}/ncellapp/checkin`,
-      `TELEGRAM_BOT_TOKEN=test-bot-token`,
+      'TELEGRAM_BOT_TOKEN=test-bot-token',
       `TELEGRAM_WEBHOOK_SECRET=${WEBHOOK_SECRET}`,
       `TELEGRAM_PAIR_CODE=${PAIR_CODE}`,
       `TELEGRAM_API_BASE=http://127.0.0.1:${TELEGRAM_PORT}`,
-      `NCELL_TEST_TARGET_IN_MS=3600000`,
+      `NCELL_TEST_TARGET_IN_MS=${RUN_AFTER_MS}`,
       '',
     ].join('\n'),
   );
 
   let workerLog = '';
-  worker = spawn('npx', ['wrangler', 'dev', '--port', String(WORKER_PORT), '--persist-to', state], {
+  worker = spawn('npx', ['wrangler', 'dev', '--port', String(WORKER_PORT), '--persist-to', state, '--test-scheduled'], {
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: true,
   });
@@ -209,10 +228,8 @@ try {
   assert.equal(webhookCalls.length, 1);
   assert.equal(webhookCalls[0]?.secret_token, WEBHOOK_SECRET);
   assert.equal(menuCalls.length, 1);
-  assert.ok(
-    (menuCalls[0]?.commands as Array<{ command: string }>).some((item) => item.command === 'pause'),
-    'Telegram command menu includes pause',
-  );
+  const menu = (menuCalls[0]?.commands as Array<{ command: string }>).map((item) => item.command);
+  assert.deepEqual(menu, ['login', 'otp', 'script', 'status', 'help']);
   console.log('webhook setup ok');
 
   // ---- webhook security
@@ -238,153 +255,163 @@ try {
   await reply(OTHER_CHAT, /Not authorized/, start);
   console.log('pairing ok');
 
-  // ---- login
+  // ---- help shows only the reduced command surface
   start = messages.length;
-  await update(CHAT, '/login 9812345678');
+  await update(CHAT, '/help');
+  const help = await reply(CHAT, /Ncell automation/, start);
+  for (const command of ['/login', '/otp', '/script', '/status', '/help']) {
+    assert.match(help, new RegExp(command.replace('/', '\\/')));
+  }
+  for (const removed of ['/run', '/pause', '/resume', '/smoke', '/claim', '/unpair', '/pair']) {
+    assert.doesNotMatch(help, new RegExp(`${removed.replace('/', '\\/')}(?!\\w)`));
+  }
+  console.log('help ok');
+
+  // ---- login uses the number saved at setup; extra numbers are ignored
+  start = messages.length;
+  await update(CHAT, '/otp 123456');
+  await reply(CHAT, /No pending OTP/, start);
+  start = messages.length;
+  await update(CHAT, '/login 9800000000');
   await reply(CHAT, /OTP sent to 98\*{6}78/, start);
+  start = messages.length;
+  await update(CHAT, '/otp 000000');
+  await reply(CHAT, /❌ Error/, start);
   start = messages.length;
   await update(CHAT, '/otp 123456');
   await reply(CHAT, /Logged in as 98\*{6}78/, start);
-  const status = await (
-    await fetch(`http://127.0.0.1:${WORKER_PORT}/status`, {
-      headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
-    })
-  ).json() as any;
+  const status = await admin('/status');
   assert.equal(status.account.account, '9812345678');
+  assert.equal(status.configuredNumber, '98******78');
   assert.ok(status.target > Date.now(), 'midnight alarm armed');
   assert.equal(status.telegram.paired, true);
   console.log('login ok');
 
-  // ---- pause / resume
+  // ---- the dashboard before the first run
   start = messages.length;
-  await update(CHAT, '/pause');
-  await reply(CHAT, /paused/i, start);
-  const paused = await (
-    await fetch(`http://127.0.0.1:${WORKER_PORT}/status`, {
-      headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
-    })
-  ).json() as any;
-  assert.equal(paused.paused, true);
-  assert.equal(paused.alarm, null);
-  start = messages.length;
-  await update(CHAT, '/resume');
-  await reply(CHAT, /resumed/i, start);
-  const resumed = await (
-    await fetch(`http://127.0.0.1:${WORKER_PORT}/status`, {
-      headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
-    })
-  ).json() as any;
-  assert.equal(resumed.paused, false);
-  assert.ok(resumed.target > Date.now());
-  assert.ok(resumed.alarm !== null);
-  console.log('pause/resume ok');
+  await update(CHAT, '/status');
+  const fresh = await reply(CHAT, /^Account: 98\*{6}78\n/, start);
+  assert.match(fresh, /\nScript: default\n/);
+  assert.match(fresh, /\nNext script start: .* NPT\n/);
+  assert.match(fresh, /\nFree 100MB claimed: not yet\n/);
+  assert.match(fresh, /\nNext claim window: not yet\n/);
+  assert.match(fresh, /\nLast run: never\n/);
+  assert.match(fresh, /\nWeekly rank: not collected yet$/);
+  console.log('fresh status ok');
 
-  // ---- script edit from Telegram (next message)
+  // ---- removed commands are rejected without touching Ncell
+  const beforeRemoved = mock.counts.requests;
+  for (const removed of [
+    '/pause',
+    '/resume',
+    '/run',
+    '/smoke',
+    '/last',
+    '/claim',
+    '/arm',
+    '/unpair',
+    '/pair',
+    '/logout',
+    '/subscribe 1225',
+  ]) {
+    start = messages.length;
+    await update(CHAT, removed);
+    await reply(CHAT, /Unknown command\. Send \/help\./, start);
+  }
+  assert.equal(mock.counts.requests, beforeRemoved, 'removed commands made no Ncell requests');
+  console.log('removed commands ok');
+
+  // ---- script editing: next message, inline replacement, and no reset
+  start = messages.length;
+  await update(CHAT, '/script');
+  await reply(CHAT, /Active script \(default\)/, start);
   start = messages.length;
   await update(CHAT, '/script set');
   await reply(CHAT, /Send the new/, start);
   start = messages.length;
-  await update(CHAT, 'ncell game status\n');
-  await reply(CHAT, /Script saved \(1 steps?/, start);
-  let active = await (
-    await fetch(`http://127.0.0.1:${WORKER_PORT}/script`, {
-      headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
-    })
-  ).json() as { custom: boolean; source: string };
+  await update(CHAT, 'ncell game spinn');
+  await reply(CHAT, /❌ Error: Line 1: Unsupported game command/, start);
+  start = messages.length;
+  await update(CHAT, 'ncell game status');
+  await reply(CHAT, /Script saved \(1 step, 17 bytes\)/, start);
+  let active = await admin('/script');
   assert.equal(active.custom, true);
   assert.match(active.source, /game status/);
 
-  // ---- inline script replacement and reset
   start = messages.length;
   await update(CHAT, '/script set\nncell game check-in');
-  await reply(CHAT, /Script saved/, start);
+  await reply(CHAT, /Script saved \(1 step, 19 bytes\)/, start);
   start = messages.length;
   await update(CHAT, '/script reset');
-  await reply(CHAT, /Default script restored/, start);
-  active = await (
-    await fetch(`http://127.0.0.1:${WORKER_PORT}/script`, {
-      headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
-    })
-  ).json() as { custom: boolean; source: string };
-  assert.equal(active.custom, false);
+  await reply(CHAT, /Usage: \/script/, start);
+  active = await admin('/script');
+  assert.match(active.source, /game check-in/, 'reset is not a command');
+
+  start = messages.length;
+  await update(CHAT, `/script set\n${DEFAULT_SCRIPT}`);
+  await reply(CHAT, /Script saved \(13 steps/, start);
+  active = await admin('/script');
   assert.match(active.source, /plans subscribe 1225/);
   console.log('script edit ok');
 
-  // ---- one-off plan purchase
-  start = messages.length;
-  await update(CHAT, '/subscribe 1225');
-  await reply(CHAT, /Subscribed to Daily Data \(Rs 99\.00\)/, start);
-  start = messages.length;
-  await update(CHAT, '/subscribe 1225');
-  await reply(CHAT, /Already subscribed to Daily Data/, start);
-  console.log('subscribe ok');
+  // ---- a plain message without an edit window is ignored
+  const beforePlain = messages.length;
+  await update(CHAT, 'hello');
+  await sleep(300);
+  assert.equal(messages.length, beforePlain, 'plain message was ignored');
+  console.log('plain message ok');
 
-  // ---- safe check (no tokens)
-  start = messages.length;
-  await update(CHAT, '/smoke');
-  await reply(CHAT, /Safe check started/, start);
-  await reply(CHAT, /Step 1\/1/, start);
-  await reply(CHAT, /Run complete.*1\/1 steps/, start);
-  await reply(CHAT, /Safe check complete; daily script restored/, start);
-  const script = await (
-    await fetch(`http://127.0.0.1:${WORKER_PORT}/script`, {
-      headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
-    })
-  ).json() as { custom: boolean };
-  assert.equal(script.custom, false, 'safe check restored the default script');
-  console.log('smoke ok');
-
-  // ---- full run with step-by-step Telegram logs
-  start = messages.length;
-  await update(CHAT, '/run');
-  await reply(CHAT, /Manual run started \(13 steps\)/, start);
-  await reply(CHAT, /Step 1\/13/, start, 30_000);
-  await reply(CHAT, /Step 13\/13/, start, 60_000);
-  await reply(CHAT, /Run complete.*13\/13 steps/, start, 60_000);
+  // ---- the cron watchdog starts the run, which reports steps, claims the plan and saves rank/prize
+  const runStart = messages.length;
+  await triggerScheduled();
+  await reply(CHAT, /Step 1\/13/, runStart, 60_000);
+  await reply(CHAT, /Step 13\/13/, runStart, 60_000);
+  await reply(CHAT, /Run complete.*13\/13 steps/, runStart, 60_000);
   const runText = messages
-    .slice(start)
+    .slice(runStart)
     .filter((message) => message.chat_id === CHAT)
     .map((message) => message.text)
     .join('\n');
   assert.match(runText, /Step 1\/13/);
   assert.match(runText, /Step 13\/13/);
-  assert.equal(mock.counts.subscribe, 3);
+  assert.equal(mock.counts.subscribe, 1);
   assert.equal(mock.counts.mathStart, 1);
   assert.ok(mock.tokens < 25);
-  console.log('run ok (13 steps reported)');
+  console.log('scheduled run ok (13 steps reported)');
+
+  // ---- /status uses saved data only
+  const beforeStatus = mock.counts.requests;
+  start = messages.length;
+  await update(CHAT, '/status');
+  const dashboard = await reply(CHAT, /^Account: 98\*{6}78\n/, start);
+  assert.match(dashboard, /\nScript: custom\n/);
+  assert.match(dashboard, /\nNext script start: .* NPT\n/);
+  assert.match(dashboard, /\nFree 100MB claimed: \d{2}\/\d{2}\/\d{4} \d{2}:\d{2}:\d{2} NPT\n/);
+  assert.match(dashboard, /\nNext claim window: \d{2}\/\d{2}\/\d{4} \d{2}:\d{2}:\d{2} NPT\n/);
+  assert.match(dashboard, /\nLast run: ok — 13\/13 steps in .+\n/);
+  assert.match(dashboard, /\nWeekly rank: #1234 — 100MB$/);
+  assert.equal(mock.counts.requests, beforeStatus, '/status made no Ncell requests');
+  console.log('status dashboard ok');
+
+  // ---- saved status is available through the admin API too
+  const final = await admin('/status');
+  assert.equal(final.last.ok, true);
+  assert.equal(final.last.trigger, 'cron');
+  assert.equal(final.last.done, 13);
+  assert.equal(final.last.total, 13);
+  assert.equal(final.last.failed, null);
+  assert.equal(final.gameRank.rank, 1234);
+  assert.equal(final.gameRank.prize, '100MB');
+  assert.equal(final.planClaim.planId, '1225');
 
   // ---- an unpaired chat cannot spend tokens
-  const before = mock.counts.requests;
+  const beforeOther = mock.counts.requests;
   start = messages.length;
-  await update(OTHER_CHAT, '/run');
+  await update(OTHER_CHAT, '/status');
   await reply(OTHER_CHAT, /Not authorized/, start);
-  await sleep(500);
-  assert.equal(mock.counts.requests, before, 'unpaired chat did not reach Ncell');
+  await sleep(300);
+  assert.equal(mock.counts.requests, beforeOther, 'unpaired chat did not reach Ncell');
   console.log('authorization ok');
-
-  // ---- status shows the persisted plan claim
-  start = messages.length;
-  await update(CHAT, '/status');
-  await reply(CHAT, /Plan 1225: claimed/, start);
-  start = messages.length;
-  await update(CHAT, '/claim');
-  await reply(CHAT, /Plan 1225/, start);
-  console.log('status plan claim ok');
-
-  // ---- unpair, then pair again with /pair
-  start = messages.length;
-  await update(CHAT, '/unpair');
-  await reply(CHAT, /no longer paired/, start);
-  start = messages.length;
-  await update(CHAT, '/status');
-  await reply(CHAT, /Not authorized/, start);
-  start = messages.length;
-  await update(CHAT, `/pair ${PAIR_CODE}`);
-  await reply(CHAT, /Paired/, start);
-  start = messages.length;
-  await update(CHAT, '/unpair');
-  await reply(CHAT, /no longer paired/, start);
-  console.log('unpair ok');
 } finally {
   stop(worker);
   ncellServer.close();

@@ -20,6 +20,7 @@ import {
   saveConfig,
   setSecret,
   setupTelegramBot,
+  waitFor,
   waitForAuth,
   waitForLogin,
 } from './lib.mjs';
@@ -35,8 +36,8 @@ Options:
   --no-deploy             Do not deploy; use the saved Worker URL
   --telegram-token=...    Bot token from @BotFather
   --pair-code=...         Fixed Telegram pairing code (8-64 chars)
-  --number=98...          Ncell number (optional; otherwise log in via Telegram)
-  --otp=...               OTP for --number (unattended login)
+  --number=98...          Ncell number for this deployment (saved as a Worker secret)
+  --otp=...               OTP for an unattended login
   --no-telegram           Skip Telegram configuration
   --no-login              Skip the Ncell login step
   --no-wait               Do not wait for Telegram pairing or Ncell login
@@ -55,6 +56,53 @@ function readExisting() {
   } catch {
     return {};
   }
+}
+
+function normalizeNumber(input) {
+  const value = input.trim().replace(/\s+/g, '');
+  const number = value.startsWith('+977') ? value.slice(4) : value;
+  if (!/^9\d{9}$/.test(number)) {
+    throw new Error('Use a 10-digit Nepal mobile number, optionally prefixed with +977');
+  }
+  return number;
+}
+
+function maskNumber(value) {
+  return `${value.slice(0, 2)}${'*'.repeat(value.length - 4)}${value.slice(-2)}`;
+}
+
+/** One deployment belongs to one Ncell number. Save it as a secret so /login needs no argument. */
+async function ensureNumber(config) {
+  const status = await api(config, 'GET', '/status');
+  const supplied = argument('number');
+  let number = supplied ?? status.account?.account ?? config.number;
+  if (number === undefined) {
+    if (!process.stdin.isTTY) {
+      throw new Error('Pass --number=98XXXXXXXX so this deployment knows which Ncell number to log in');
+    }
+    number = await ask('Ncell number (98XXXXXXXX, saved for /login): ');
+  }
+  number = normalizeNumber(number);
+  const switched = supplied !== undefined && status.account?.account !== undefined && status.account.account !== number;
+  config.number = number;
+  saveConfig(config);
+
+  if (status.configuredNumber !== maskNumber(number)) {
+    console.log('\nSaving the Ncell number as a Worker secret...');
+    setSecret('NCELL_NUMBER', number);
+    console.log('Waiting for the new Worker version to receive it...');
+    await waitFor(
+      'NCELL_NUMBER secret',
+      async () => {
+        const fresh = await api(config, 'GET', '/status');
+        return fresh.configuredNumber === maskNumber(number) ? true : undefined;
+      },
+      120_000,
+      1000,
+    );
+  }
+  console.log(`\nNcell number: ${maskNumber(number)}${switched ? ' (login required)' : ''}`);
+  return { number, switched };
 }
 
 async function ensureCloudflare() {
@@ -116,10 +164,10 @@ async function setupTelegram(config) {
   }
 }
 
-async function ensureLogin(config, existing, telegramReady) {
-  let status = await api(config, 'GET', '/status');
-  if (status.account?.account) {
-    console.log(`\nAlready logged in as ${status.account.account}.`);
+async function ensureLogin(config, number, switched, telegramReady) {
+  const status = await api(config, 'GET', '/status');
+  if (status.account?.account === number && !switched) {
+    console.log(`\nAlready logged in as ${maskNumber(number)}.`);
     return true;
   }
   if (flag('no-login') || flag('skip-login')) {
@@ -127,43 +175,35 @@ async function ensureLogin(config, existing, telegramReady) {
     return false;
   }
 
-  let number = argument('number') ?? existing.number;
   const otp = argument('otp');
 
-  if (number !== undefined && otp !== undefined) {
-    await api(config, 'POST', '/login', { number });
-    await api(config, 'POST', '/verify', { number, otp });
-    config.number = number;
-    saveConfig(config);
-    console.log(`\nLogged in as ${number}.`);
+  if (otp !== undefined) {
+    await api(config, 'POST', '/login');
+    await api(config, 'POST', '/verify', { otp });
+    console.log(`\nLogged in as ${maskNumber(number)}.`);
     return true;
   }
 
-  if (number !== undefined) {
-    const sent = await api(config, 'POST', '/login', { number });
-    config.number = number;
-    saveConfig(config);
-    console.log(`\nOTP sent to ${sent.msisdn ?? number}.`);
-    if (process.stdin.isTTY && !flag('no-wait')) {
-      const code = await ask('OTP from SMS (leave blank to enter it in Telegram): ');
-      if (code !== '') {
-        await api(config, 'POST', '/verify', { number, otp: code });
-        console.log(`Logged in as ${number}.`);
-        return true;
-      }
+  const sent = await api(config, 'POST', '/login');
+  console.log(`\nOTP sent to ${maskNumber(sent.msisdn ?? number)}.`);
+  if (process.stdin.isTTY && !flag('no-wait')) {
+    const code = await ask('OTP from SMS (leave blank to enter it in Telegram): ');
+    if (code !== '') {
+      await api(config, 'POST', '/verify', { otp: code });
+      console.log(`Logged in as ${maskNumber(number)}.`);
+      return true;
     }
   }
 
   if (!telegramReady) {
     console.log('\nNcell login is still pending.');
-    console.log('Run `npm run login` to enter the number and OTP in this terminal, or configure');
+    console.log('Run `npm run login` to enter the OTP in this terminal, or configure');
     console.log('Telegram with `npm run setup` and use /login + /otp there.');
     return false;
   }
 
   console.log('\nOpen Telegram and send:');
-  if (number === undefined) console.log('  /login 98XXXXXXXX');
-  else console.log(`  /login is already pending for ${number}; send the SMS code:`);
+  console.log('  /login');
   console.log('  /otp 123456');
 
   if (flag('no-wait')) {
@@ -205,6 +245,8 @@ await main(async () => {
   if (suppliedToken !== undefined && suppliedToken.length < 16) {
     throw new Error('Admin token must be at least 16 characters');
   }
+  const suppliedNumber = argument('number');
+  if (suppliedNumber !== undefined && suppliedNumber !== 'true') normalizeNumber(suppliedNumber);
   let token = suppliedToken ?? existing.token;
   if (token === undefined || token.length < 16) token = randomBytes(32).toString('hex');
 
@@ -244,8 +286,9 @@ await main(async () => {
   await waitForAuth(config);
   console.log(`Worker is up: ${baseUrl}`);
 
+  const { number, switched } = await ensureNumber(config);
   const telegramReady = await setupTelegram(config);
-  const loggedIn = await ensureLogin(config, existing, telegramReady);
+  const loggedIn = await ensureLogin(config, number, switched, telegramReady);
 
   if (loggedIn && !flag('no-smoke')) {
     try {
@@ -255,7 +298,7 @@ await main(async () => {
       console.warn(
         `\nSafe check failed: ${error instanceof Error ? error.message : String(error)}`,
       );
-      console.warn('The schedule is still armed. Try `npm run smoke` or /smoke in Telegram.');
+      console.warn('The schedule is still armed. Try `npm run smoke` in the terminal.');
     }
   } else if (!loggedIn) {
     console.log('\nSkipping the safe check until the Ncell login is complete.');
@@ -272,6 +315,5 @@ await main(async () => {
     console.log('  npm run setup    # resume Telegram pairing and Ncell login');
   }
   console.log('  npm run status   # check the schedule any time');
-  console.log('  npm run run      # full manual run (asks first)');
   console.log('  npm run smoke    # safe test; spends nothing');
 });

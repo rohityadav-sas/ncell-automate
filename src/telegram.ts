@@ -1,7 +1,7 @@
 import { getScheduler } from './do';
-import { formatLast, formatStatus, maskNumber } from './format';
+import { formatStatus, maskNumber } from './format';
 import { sendTelegram, telegramCall } from './telegram-api';
-import { DAY_MS, errorMessage, formatNpt } from './util';
+import { errorMessage, formatNpt } from './util';
 
 interface TelegramUpdate {
   update_id?: number;
@@ -12,24 +12,13 @@ interface TelegramUpdate {
   };
 }
 
-/** Commands shown in Telegram's command menu. Names must be lowercase letters, digits or underscores. */
+/** Commands shown in Telegram's command menu. `/start` stays hidden because pairing links use it. */
 export const BOT_COMMANDS = [
-  { command: 'start', description: 'Pair this chat or show help' },
-  { command: 'help', description: 'Show every command' },
-  { command: 'status', description: 'Account, schedule and last run' },
-  { command: 'last', description: 'Full last-run log' },
-  { command: 'run', description: 'Run the daily script now' },
-  { command: 'smoke', description: 'Safe check (no game tokens)' },
-  { command: 'pause', description: 'Pause automatic midnight runs' },
-  { command: 'resume', description: 'Resume automatic midnight runs' },
-  { command: 'script', description: 'Show or edit the active script' },
-  { command: 'claim', description: 'Show or seed the plan-claim time' },
-  { command: 'subscribe', description: 'Buy a plan now' },
-  { command: 'login', description: 'Send an Ncell OTP' },
+  { command: 'login', description: 'Send the Ncell OTP' },
   { command: 'otp', description: 'Verify the Ncell OTP' },
-  { command: 'logout', description: 'Clear the saved Ncell session' },
-  { command: 'arm', description: 'Re-arm the next midnight alarm' },
-  { command: 'unpair', description: 'Disconnect this chat' },
+  { command: 'script', description: 'Show or edit the active script' },
+  { command: 'status', description: 'Account, schedule, last run and rank' },
+  { command: 'help', description: 'Show every command' },
 ] as const;
 
 function safeEqual(given: string, expected: string | undefined): boolean {
@@ -44,45 +33,28 @@ function helpText(): string {
     'Ncell automation',
     '',
     'Account',
-    '/login 98XXXXXXXX — send an OTP',
-    '/otp 123456 — verify the OTP and arm midnight',
-    '/logout — clear the saved Ncell session',
-    '',
-    'Runs',
-    '/status — account, schedule and last run',
-    '/last — full last-run log',
-    '/run — run the daily script now',
-    '/smoke — safe check (no game tokens)',
-    '/pause — pause automatic midnight runs',
-    '/resume — resume automatic runs',
-    '/arm — re-arm the next midnight alarm',
+    '/login — send an OTP to the number saved at setup',
+    '/otp 123456 — verify the OTP',
     '',
     'Script',
     '/script — show the active script',
     '/script set — replace it (send the script as the next message)',
-    '/script reset — restore the default script',
-    '/cancel — cancel a pending script edit',
     '',
-    'Plans',
-    '/subscribe <id> [category] — buy a plan now',
-    '/claim — last free-plan claim',
-    '/claim set <plan> [epoch-ms] — seed the claim time',
+    'Runs',
+    '/status — account, schedule, last run and weekly rank',
     '',
-    '/unpair — disconnect this chat',
+    '/help — show this list',
+    '',
+    'The script runs automatically at 00:00 Nepal time.',
   ].join('\n');
 }
 
-function pairText(env: Env): string {
-  if (!env.TELEGRAM_PAIR_CODE || env.TELEGRAM_PAIR_CODE.length < 8) {
-    return 'Pairing is not configured on the Worker. Run `npm run setup` again.';
-  }
+function pairText(): string {
   return [
     'This bot is private.',
     '',
-    'Open the link printed by `npm run setup`, or send:',
-    '/pair <code>',
-    '',
-    'The pairing code is in .ncell-automate.json on the machine that deployed the bot.',
+    'Open the pairing link printed by `npm run setup` and press Start.',
+    'If you no longer have it, rerun `npm run setup` on the machine that deployed the bot.',
   ].join('\n');
 }
 
@@ -105,26 +77,9 @@ async function pairChat(
     env,
     chatId,
     result.paired
-      ? `✅ Paired.\n\nSend /login 98XXXXXXXX to connect your Ncell account.\n\n${helpText()}`
-      : 'Another chat is already paired. Send /unpair from that chat first.',
+      ? `✅ Paired.\n\n${helpText()}`
+      : 'Another chat is already paired. Run `npm run telegram:reset` on the machine that deployed the bot to switch chats.',
   );
-}
-
-async function claimText(
-  stub: ReturnType<typeof getScheduler>,
-): Promise<string> {
-  const claim = await stub.getPlanClaim();
-  if (claim === null) {
-    return 'No plan claim recorded yet. The first `plans subscribe` step will create it.';
-  }
-  return [
-    `🎁 Plan ${claim.planId}`,
-    `Claimed: ${formatNpt(claim.at)}`,
-    `Ncell window reopens: ${formatNpt(claim.at + DAY_MS)}`,
-    '',
-    'Seed it after a manual purchase with:',
-    `/claim set ${claim.planId} <epoch-ms>`,
-  ].join('\n');
 }
 
 async function processUpdate(env: Env, update: TelegramUpdate): Promise<void> {
@@ -160,21 +115,12 @@ async function processUpdate(env: Env, update: TelegramUpdate): Promise<void> {
       await pairChat(env, stub, chatId, code);
       return;
     }
-    await sendTelegram(env, chatId, paired === chatId ? helpText() : pairText(env));
-    return;
-  }
-
-  if (command === '/pair') {
-    if (paired === chatId) {
-      await sendTelegram(env, chatId, 'This chat is already paired.');
-      return;
-    }
-    await pairChat(env, stub, chatId, args[0] ?? '');
+    await sendTelegram(env, chatId, paired === chatId ? helpText() : pairText());
     return;
   }
 
   if (paired !== chatId) {
-    await sendTelegram(env, chatId, 'Not authorized. Send /pair <code> first.');
+    await sendTelegram(env, chatId, 'Not authorized. Open the pairing link printed by `npm run setup` and press Start.');
     return;
   }
 
@@ -194,27 +140,23 @@ async function processUpdate(env: Env, update: TelegramUpdate): Promise<void> {
       await sendTelegram(
         env,
         chatId,
-        '📝 Send the new .ncell script as your next message, or /cancel.\n\nThe edit window closes in 10 minutes.',
+        '📝 Send the new .ncell script as your next message.\n\nThe edit window closes in 10 minutes.',
       );
     }
     return;
   }
 
-  // Any other command cancels a half-finished script edit.
-  if (command !== '/script' && command !== '/cancel') await stub.cancelScriptEdit(chatId);
+  // Any other command abandons a half-finished script edit.
+  await stub.cancelScriptEdit(chatId);
 
   switch (command) {
     case '/login': {
-      const number = args[0];
-      if (!number) {
-        await sendTelegram(env, chatId, 'Usage: /login 98XXXXXXXX');
-        return;
-      }
-      const result = await stub.requestOtp(number);
+      const result = await stub.requestOtp();
+      const note = args.length > 0 ? '\n\nThe number is fixed at setup; extra input was ignored.' : '';
       await sendTelegram(
         env,
         chatId,
-        `📩 OTP sent to ${maskNumber(result.msisdn)}.\nReply with: /otp <code>`,
+        `📩 OTP sent to ${maskNumber(result.msisdn)}.\nReply with: /otp <code>${note}`,
       );
       return;
     }
@@ -229,35 +171,9 @@ async function processUpdate(env: Env, update: TelegramUpdate): Promise<void> {
       await sendTelegram(
         env,
         chatId,
-        `✅ Logged in as ${maskNumber(result.msisdn)}.\nNext run: ${
+        `✅ Logged in as ${maskNumber(result.msisdn)}.\nNext script start: ${
           status.target ? formatNpt(status.target) : 'not armed'
-        }\n\nSend /smoke to test the game page (no tokens).`,
-      );
-      return;
-    }
-    case '/logout': {
-      await stub.logout();
-      await sendTelegram(env, chatId, '🚪 Ncell session cleared.');
-      return;
-    }
-    case '/subscribe': {
-      const planId = args[0];
-      if (!planId) {
-        await sendTelegram(env, chatId, 'Usage: /subscribe <plan-id> [category]');
-        return;
-      }
-      const category = args[1] === undefined ? undefined : Number(args[1]);
-      if (category !== undefined && (!Number.isSafeInteger(category) || category < 0)) {
-        await sendTelegram(env, chatId, 'Category must be a nonnegative integer.');
-        return;
-      }
-      const result = await stub.subscribeNow(planId, category);
-      await sendTelegram(
-        env,
-        chatId,
-        result.already
-          ? `ℹ️ Already subscribed to ${result.plan.name} (Rs ${result.plan.price}); no new purchase.`
-          : `✅ Subscribed to ${result.plan.name} (Rs ${result.plan.price}).\nPlan ID: ${result.plan.id}`,
+        }`,
       );
       return;
     }
@@ -265,64 +181,18 @@ async function processUpdate(env: Env, update: TelegramUpdate): Promise<void> {
       await sendTelegram(env, chatId, formatStatus(await stub.status()));
       return;
     }
-    case '/last': {
-      const last = await stub.last();
-      await sendTelegram(env, chatId, last ? formatLast(last) : 'No runs yet.');
-      return;
-    }
-    case '/run': {
-      const result = await stub.runNow();
-      await sendTelegram(
-        env,
-        chatId,
-        `🏃 Manual run started (${result.steps} steps). I will report each step here.`,
-      );
-      return;
-    }
-    case '/smoke': {
-      const result = await stub.smoke();
-      await sendTelegram(
-        env,
-        chatId,
-        `🧪 Safe check started (${result.steps} step). No game tokens are spent; your daily script is restored afterwards.`,
-      );
-      return;
-    }
-    case '/pause': {
-      const result = await stub.pause();
-      await sendTelegram(
-        env,
-        chatId,
-        result.runInProgress
-          ? '⏸ Automatic runs paused. The current run will finish; manual /run and /smoke still work.\n\nSend /resume to restart the schedule.'
-          : '⏸ Automatic runs paused. The midnight alarm is cleared.\n\nManual /run and /smoke still work. Send /resume to restart the schedule.',
-      );
-      return;
-    }
-    case '/resume': {
-      const result = await stub.resume();
-      await sendTelegram(
-        env,
-        chatId,
-        result.runInProgress
-          ? '▶️ Automatic runs resumed. The current run is still in progress.'
-          : `▶️ Automatic runs resumed.\nNext run: ${result.target ? formatNpt(result.target) : 'not armed'}`,
-      );
-      return;
-    }
     case '/script': {
-      if (args[0] === 'reset') {
-        const result = await stub.resetScript();
-        await sendTelegram(env, chatId, `✅ Default script restored (${result.steps} steps).`);
-        return;
-      }
       if (args[0] === 'set') {
         await stub.prepareScriptEdit(chatId);
         await sendTelegram(
           env,
           chatId,
-          '📝 Send the new .ncell script as your next message, or /cancel.\n\nThe edit window closes in 10 minutes.',
+          '📝 Send the new .ncell script as your next message.\n\nThe edit window closes in 10 minutes.',
         );
+        return;
+      }
+      if (args.length > 0) {
+        await sendTelegram(env, chatId, 'Usage: /script (show) or /script set (replace)');
         return;
       }
       const script = await stub.getScript();
@@ -331,59 +201,7 @@ async function processUpdate(env: Env, update: TelegramUpdate): Promise<void> {
       await sendTelegram(
         env,
         chatId,
-        `Active script (${script.custom ? 'custom' : 'default'}):\n\n${source}\n\nEdit with /script set or /script reset.`,
-      );
-      return;
-    }
-    case '/cancel': {
-      await stub.cancelScriptEdit(chatId);
-      await sendTelegram(env, chatId, 'Script edit cancelled.');
-      return;
-    }
-    case '/claim': {
-      if (args[0] !== 'set') {
-        await sendTelegram(env, chatId, await claimText(stub));
-        return;
-      }
-      const planId = args[1];
-      if (!planId) {
-        await sendTelegram(env, chatId, 'Usage: /claim set <plan-id> [epoch-ms]');
-        return;
-      }
-      const at = args[2] === undefined ? undefined : Number(args[2]);
-      if (at !== undefined && (!Number.isFinite(at) || at <= 0)) {
-        await sendTelegram(env, chatId, 'Timestamp must be a positive epoch in milliseconds.');
-        return;
-      }
-      const claim = await stub.setPlanClaim(planId, at);
-      await sendTelegram(
-        env,
-        chatId,
-        `✅ Plan claim seeded.\nPlan: ${claim.planId}\nClaimed: ${formatNpt(claim.at)}\nNext window: ${formatNpt(
-          claim.at + DAY_MS,
-        )}`,
-      );
-      return;
-    }
-    case '/arm': {
-      const result = await stub.arm();
-      await sendTelegram(
-        env,
-        chatId,
-        result.paused
-          ? '⏸ Automatic runs are paused. Send /resume to arm the next midnight.'
-          : `⏰ Next run: ${result.target ? formatNpt(result.target) : 'not armed'}\nAlarm: ${
-              result.alarm ? formatNpt(result.alarm) : 'none'
-            }`,
-      );
-      return;
-    }
-    case '/unpair': {
-      const result = await stub.unpairTelegram(chatId);
-      await sendTelegram(
-        env,
-        chatId,
-        result.unpaired ? 'This chat is no longer paired.' : 'This chat was not paired.',
+        `Active script (${script.custom ? 'custom' : 'default'}):\n\n${source}\n\nEdit with /script set.`,
       );
       return;
     }

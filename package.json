@@ -1,6 +1,6 @@
 {
   "name": "ncell-automate",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Daily Ncell rewards automation on Cloudflare Workers Free, controlled by Telegram.",
@@ -33,9 +33,8 @@
     "telegram:reset": "node scripts/telegram-reset.mjs",
     "status": "node scripts/status.mjs",
     "smoke": "node scripts/smoke.mjs",
-    "run": "node scripts/run.mjs",
     "check": "tsc --noEmit",
-    "test": "tsx test/script.test.ts && tsx test/game.test.ts && tsx test/engine.test.ts",
+    "test": "tsx test/script.test.ts && tsx test/game.test.ts && tsx test/format.test.ts && tsx test/engine.test.ts",
     "test:e2e": "tsx test/e2e.ts && tsx test/cli-e2e.ts && tsx test/telegram-e2e.ts",
     "bench": "tsx test/bench.ts"
   },
